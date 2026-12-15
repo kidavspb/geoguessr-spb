@@ -17,10 +17,10 @@ from playwright.sync_api import expect
 
 def test_feedback_link_is_only_on_start_and_fits_mobile(page, server):
     page.goto(server)
-    link = page.get_by_role('link', name='Напиши нам в Telegram')
+    link = page.get_by_role('link', name='Напиши нам в ВК')
     expect(link).to_have_count(1)
     expect(page.locator('#start-screen .start-feedback a')).to_have_count(1)
-    expect(link).to_have_attribute('href', 'https://t.me/geoguessr_spb_ru')
+    expect(link).to_have_attribute('href', 'https://vk.me/club232656658')
     expect(link).to_have_attribute('rel', 'noopener noreferrer')
     for width in [320, 375, 390, 430, 1280]:
         page.set_viewport_size({'width': width, 'height': 844})
