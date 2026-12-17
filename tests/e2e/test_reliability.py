@@ -11,6 +11,12 @@ def _wait_round(page, number=1):
     expect(page.locator('#current-round')).to_have_text(str(number))
     expect(page.locator('#panorama-player .stub-pano')).to_be_visible(timeout=10000)
     expect(page.locator('#photo-overlay')).to_be_hidden(timeout=10000)
+    # На прогретом раунде оверлей не успевает появиться, а Player добавлен
+    # в DOM до первого кадра. Только после кадра включаются ввод и таймер.
+    page.wait_for_function("""async number => {
+        const { state } = await import('/static/js/state.js');
+        return state.currentLocation?.round === number && state.roundInteractive;
+    }""", arg=number, timeout=10000)
 
 
 def _answer(page):
