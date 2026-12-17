@@ -5,6 +5,7 @@
 import { state, SPB_CENTER, DEFAULT_ZOOM, PIN_RED, PIN_NAVY } from './state.js';
 import { createPinElement, TILE_SIZE, mercatorY, mercatorYInv } from './utils.js';
 import { reloadFailedScript, withTimeout } from './sdk.js';
+import { rememberMarker, savedMarker } from './resume.js';
 
 const API_READY_TIMEOUT_MS = 12000;
 let v3ReadyPromise = null;
@@ -114,8 +115,11 @@ export async function initMap() {
     state.map.addChild(new YMapListener({
         layer: 'any',
         onClick: (object, event) => {
-            if (event && event.coordinates) {
+            if (state.roundInteractive && !state.pendingGuess &&
+                    (!state.roundDeadline || Date.now() < state.roundDeadline) &&
+                    event?.coordinates) {
                 placeMarker(event.coordinates);
+                rememberMarker();
             }
         }
     }));
@@ -153,6 +157,7 @@ export function destroyMainMap() {
 function placeMarker(coordinates) {
     const [lon, lat] = coordinates;
     state.guessCoords = { latitude: lat, longitude: lon };
+    if (!state.map) return;
 
     if (state.currentMarker) {
         state.map.removeChild(state.currentMarker);
@@ -169,6 +174,13 @@ function placeMarker(coordinates) {
     if (hint) hint.classList.add('hidden');
     document.getElementById('guess-btn').disabled =
         !state.roundInteractive || state.guessSubmitting;
+}
+
+/** Карта и панорама загружаются независимо. Восстанавливаем только ввод
+ * текущей версии места, даже если карта пока не успела открыться. */
+export function restoreMarker() {
+    const marker = savedMarker();
+    if (marker && !state.currentMarker) placeMarker(marker);
 }
 
 /**

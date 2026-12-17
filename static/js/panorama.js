@@ -62,7 +62,7 @@ export function showLoadingOverlay(text, actions = {}) {
     overlay.classList.remove('hidden');
 }
 
-function hideLoadingOverlay() {
+export function hideLoadingOverlay() {
     clearTimeout(state.overlayTimer);
     setOverlayActions();
     document.getElementById('photo-overlay').classList.add('hidden');
@@ -128,10 +128,15 @@ async function locatePanorama(latitude, longitude) {
             LOCATE_TIMEOUT_MS,
             'Таймаут поиска панорамы'
         );
-        if (result && result.length) {
-            return { status: 'ready', panorama: result[0] };
+        // Только успешный пустой массив означает отсутствие съёмки.
+        // Повреждённый ответ SDK не должен менять точку для всех игроков.
+        if (!Array.isArray(result)) return { status: 'network_error', panorama: null };
+        if (!result.length) return { status: 'no_coverage', panorama: null };
+        const position = result[0].getPosition().slice(0, 2);
+        if (!Number.isFinite(position[0]) || !Number.isFinite(position[1])) {
+            return { status: 'network_error', panorama: null };
         }
-        return { status: 'no_coverage', panorama: null };
+        return { status: 'ready', panorama: result[0], position };
     } catch (error) {
         return { status: 'network_error', panorama: null, error };
     }
@@ -221,8 +226,7 @@ async function prepareRound(initialLocation, task = null) {
         }
 
         if (located.status === 'ready') {
-            const panorama = located.panorama;
-            const position = panorama.getPosition().slice(0, 2);
+            const { panorama, position } = located;
             const drift = distanceKm(
                 location.latitude, location.longitude, position[0], position[1]
             );
@@ -230,7 +234,7 @@ async function prepareRound(initialLocation, task = null) {
             if (drift <= maxDrift) {
                 // Сервер требует проверку для районов и точной границы города;
                 // со второго раунда она ещё и отсекает повтор панорамы.
-                if (location.requires_spatial_validation || location.round > 1) {
+                if (location.requires_spatial_validation || location.daily || location.round > 1) {
                     const validation = await api.validatePanorama(
                         location.round_id,
                         position[0],
@@ -449,7 +453,7 @@ function nextPaint() {
  */
 export async function loadPanorama(location, preloadTask = null) {
     const visibleStarted = performance.now();
-    const loadId = ++state.roundLoadId;
+    const loadId = state.roundLoadId;
     disposePanoramaPlayer();
     state.actualPoint = null;
 
@@ -519,7 +523,8 @@ export async function loadPanorama(location, preloadTask = null) {
         state.panoramaPlayer = player;
         if (player.events && typeof player.events.add === 'function') {
             player.events.add('error', () => {
-                if (state.currentRoundId === prepared.location.round_id) {
+                if (loadId === state.roundLoadId && !state.pendingGuess &&
+                        state.currentRoundId === prepared.location.round_id) {
                     showLoadingOverlay('Яндекс не смог дорисовать панораму.', { retry: true });
                 }
             });

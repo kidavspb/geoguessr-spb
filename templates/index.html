@@ -85,6 +85,13 @@
                     не вышло, — иначе раунд без очков.</p>
                 {% endif %}
 
+                <div id="resume-game" class="resume-game hidden"
+                     data-resume-url="{{ resume_url }}"
+                     data-previous="{{ '1' if session.get('game_id') else '' }}">
+                    <button id="resume-btn" class="btn btn-secondary"
+                            aria-describedby="resume-hint">Продолжить игру</button>
+                    <small id="resume-hint"></small>
+                </div>
                 <div class="input-group">
                     <label for="player-name">Твоё имя</label>
                     <input type="text" id="player-name" placeholder="Аноним" maxlength="50" autocomplete="nickname">
@@ -253,6 +260,14 @@
                 </div>
             </div>
 
+            <div class="guess-recovery hidden" id="guess-recovery">
+                <div class="guess-recovery-card">
+                    <p role="status" id="guess-error"></p>
+                    <button id="retry-guess-btn" class="btn btn-primary">Повторить отправку</button>
+                    <button id="guess-back-btn" class="btn btn-secondary">К настройкам</button>
+                </div>
+            </div>
+
             {% if halloween %}
             <!-- Погоня: только CSS поверх панорамы, клики проходят насквозь -->
             <div class="chase-layer hidden" id="chase-layer" aria-hidden="true">
@@ -339,6 +354,7 @@
 
                 <!-- Фактическая сложность места по статистике промахов -->
                 <p class="result-difficulty hidden" id="result-difficulty"></p>
+                <p class="result-difficulty hidden" id="round-unranked">Панорама отличается от общего набора. Игра продолжается вне зачёта дня.</p>
 
                 <div class="result-panel-spacer"></div>
                 <button id="next-round-btn" class="btn btn-primary">Продолжить</button>
@@ -361,6 +377,7 @@
 
                 <!-- Сравнение с автором челленджа (если играли по ссылке-вызову) -->
                 <div id="challenge-compare" class="challenge-compare hidden"></div>
+                <p id="final-unranked" class="unranked-notice hidden">Одна из панорам отличалась от общего набора. Твой результат сохранён вне дневного зачёта.</p>
 
                 <!-- Топ сегодняшнего вызова дня (если игра была daily) -->
                 <div id="daily-top" class="daily-top hidden"></div>

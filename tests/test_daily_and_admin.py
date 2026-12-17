@@ -13,7 +13,9 @@ def _finish_game(client, rounds=5):
     for _ in range(rounds):
         loc = client.get('/api/game/location').get_json()
         points.append((loc['latitude'], loc['longitude']))
-        guess_at_target(client, loc)
+        result = guess_at_target(client, loc)
+        assert result['round_id'] == loc['round_id']
+        assert result['round'] == len(points)
     return points
 
 
@@ -77,10 +79,8 @@ def test_daily_info_and_leaderboard(client, app):
     # Обычные игры в топ дня не попадают
     other = app.test_client()
     other.post('/api/game/start', json={'player_name': 'Обычный'})
-    for _ in range(5):
-        loc = other.get('/api/game/location').get_json()
-        other.post('/api/game/guess',
-                   json={'latitude': loc['latitude'], 'longitude': loc['longitude']})
+    _finish_game(other)
+    assert other.get('/api/game/results').get_json()['challenge_token']
     board = client.get('/api/daily/leaderboard').get_json()
     assert all(e['player_name'] != 'Обычный' for e in board['leaderboard'])
 

@@ -240,6 +240,23 @@ h1, h2 {
     margin-bottom: 0.65rem;
 }
 
+.resume-game {
+    margin-bottom: 1.5rem;
+    color: var(--cream);
+    overflow-wrap: anywhere;
+}
+
+#start-screen .resume-game .btn {
+    color: var(--cream);
+    border-color: var(--green-light);
+    background: rgba(106, 185, 70, 0.12);
+}
+
+.resume-game small {
+    display: block;
+    line-height: 1.4;
+}
+
 .start-logo {
     width: 132px;
     height: auto;
@@ -1187,6 +1204,40 @@ h1, h2 {
 
 .photo-overlay-actions .btn-secondary {
     background: rgba(255, 255, 255, 0.7);
+}
+
+.guess-recovery {
+    position: absolute;
+    inset: 0;
+    z-index: 50;
+    display: grid;
+    place-items: center;
+    padding: 1rem;
+    overflow: auto;
+    background: rgba(35, 28, 98, 0.65);
+}
+
+.guess-recovery-card {
+    width: min(100%, 360px);
+    padding: 1.25rem;
+    border-radius: var(--radius-card);
+    background: var(--cream);
+    text-align: center;
+    line-height: 1.45;
+}
+
+.guess-recovery-card p {
+    margin-bottom: 1rem;
+}
+
+.guess-recovery-card .btn-secondary {
+    color: var(--navy);
+}
+
+.unranked-notice {
+    margin-bottom: 1.25rem;
+    color: var(--navy);
+    line-height: 1.45;
 }
 
 .overlay-logo {

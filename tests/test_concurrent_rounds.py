@@ -16,11 +16,12 @@ def overlapping_posts(app, client):
     blocks the second worker until the first commits, so we release after a
     bounded wait as well. No barrier is put *inside* the transaction lock.
     """
-    def run(first, second):
+    def run(first, second, *, other_client=None):
         first_read = Event()
         second_read = Event()
         release = Event()
         cookie = client.get_cookie('session').value
+        second_cookie = (other_client or client).get_cookie('session').value
 
         def after_execute(conn, cursor, statement, parameters, context, executemany):
             if not statement.lstrip().upper().startswith('SELECT') or 'game_rounds' not in statement:
@@ -31,9 +32,9 @@ def overlapping_posts(app, client):
             elif current_thread().name.endswith('_1'):
                 second_read.set()
 
-        def post(request):
+        def post(request, session_cookie):
             worker = app.test_client()
-            worker.set_cookie('session', cookie)
+            worker.set_cookie('session', session_cookie)
             return worker.post(request[0], json=request[1])
 
         with app.app_context():
@@ -41,10 +42,10 @@ def overlapping_posts(app, client):
         event.listen(engine, 'after_cursor_execute', after_execute)
         try:
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix='round-test') as executor:
-                pending_first = executor.submit(post, first)
+                pending_first = executor.submit(post, first, cookie)
                 try:
                     assert first_read.wait(5)
-                    pending_second = executor.submit(post, second)
+                    pending_second = executor.submit(post, second, second_cookie)
                     second_read.wait(0.3)
                 finally:
                     release.set()
@@ -82,6 +83,34 @@ def test_concurrent_skips_return_same_candidate(client, overlapping_posts):
     assert replay.get_json()['replayed'] is True
     for key in ('latitude', 'longitude', 'location_version'):
         assert first.get_json()[key] == replay.get_json()[key]
+
+
+@pytest.mark.parametrize('first_endpoint', ['ready', 'skip_location'])
+def test_daily_show_and_replacement_are_serialized_across_games(
+        client, app, overlapping_posts, first_endpoint):
+    """Либо первый показ закрепляет место, либо старая версия отвергается."""
+    other = app.test_client()
+    a = client.post('/api/game/start', json={'daily': True}).get_json()['location']
+    b = other.post('/api/game/start', json={'daily': True}).get_json()['location']
+    second_endpoint = 'skip_location' if first_endpoint == 'ready' else 'ready'
+    first, second = overlapping_posts(
+        ('/api/game/' + first_endpoint, a), ('/api/game/' + second_endpoint, b),
+        other_client=other,
+    )
+    assert first.status_code == 200
+    latest = app.test_client().post('/api/game/start', json={'daily': True}).get_json()['location']
+    if first_endpoint == 'ready':
+        assert second.status_code == 200 and second.get_json()['daily_unranked']
+        assert client.get('/api/game/location').get_json() == a
+        common = a
+    else:
+        assert second.status_code == 409 and second.get_json()['reason'] == 'stale_location'
+        common = first.get_json()
+        assert not common['daily_unranked']
+        current = other.get('/api/game/location').get_json()
+        assert current['location_version'] == common['location_version'] == 1
+        assert (current['latitude'], current['longitude']) == (common['latitude'], common['longitude'])
+    assert (latest['latitude'], latest['longitude']) == (common['latitude'], common['longitude'])
 
 
 def test_skip_cannot_replace_an_answered_round(client, app, overlapping_posts):

@@ -6,14 +6,18 @@ import { state } from './state.js';
 import { plural, escapeHtml, getScoreClass, showScreen, showToast, reachGoal, randomPlayerName } from './utils.js';
 import { api } from './api.js';
 import {
+    offerResume, hideResumeButton, resumeOffer, restoreInput, rememberGame, forgetGame,
+    savedDeadline, rememberDeadline
+} from './resume.js';
+import {
     loadPanorama, prefetchNextRound, discardPreloaded, returnToPanoStart,
     showResultPano, destroyResultPano, destroyPanoramaPlayer,
     openPanoModal, closePanoModal, clientReverseGeocode, ymapsV2Ready,
-    scheduleLoadingOverlay, showLoadingOverlay
+    scheduleLoadingOverlay, showLoadingOverlay, hideLoadingOverlay
 } from './panorama.js';
 import {
     initMap, toggleMapPanel, resetMapForNewRound, showResultMap, renderFinalMap,
-    destroyMainMap, destroyResultMap, destroyFinalMap
+    destroyMainMap, destroyResultMap, destroyFinalMap, restoreMarker
 } from './maps.js';
 import {
     initDistrictPicker, openDistrictPicker, closeDistrictPicker,
@@ -21,13 +25,14 @@ import {
 } from './districts.js';
 import {
     CHASE_TIME_LIMIT, initHalloween, chaseModeOn, setChaseGame,
-    resetChase, updateChase, chaseCaught, endChase, wasCaught
+    resetChase, updateChase, chaseCaught, endChase, wasCaught, resumeChaseSound
 } from './halloween.js';
 
 const { settings, game } = state;
 const TERRITORIES = ['center', 'medium', 'hard'];
 const TERRITORY_NAMES = ['Центр', 'Средняя', 'Весь город'];
 let districtActionIconLoadId = 0;
+let dailyInfoLoadId = 0;
 
 /** Атомарно обновить tagged-union территории.
  * `districtId` существует только для активного district mode; последняя
@@ -53,6 +58,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initEventListeners();
     initToggles();
     initChallengeFromUrl();
+    offerResume();
     initDailyButton();
     checkYandexMapsAPI();
 });
@@ -78,6 +84,7 @@ function initPlayerName() {
 function initEventListeners() {
     // Стартовый экран
     document.getElementById('start-btn').addEventListener('click', () => startGame({ chase: chaseModeOn() }));
+    document.getElementById('resume-btn').addEventListener('click', () => startGame({ resume: true }));
     document.getElementById('daily-btn').addEventListener('click', () => startGame({ daily: true }));
     // Хэллоуинская погоня: всадник за логотипом есть только в сезон (см. halloween.py)
     let timeBeforeChase = 0;
@@ -100,6 +107,9 @@ function initEventListeners() {
 
     // Игровой экран
     document.getElementById('guess-btn').addEventListener('click', submitGuess);
+    document.getElementById('retry-guess-btn').addEventListener('click', retryGuess);
+    document.getElementById('guess-back-btn').addEventListener('click', returnToSettings);
+    window.addEventListener('online', retryGuess);
     document.getElementById('map-handle').addEventListener('click', toggleMapPanel);
     document.getElementById('pano-home').addEventListener('click', returnToPanoStart);
     document.getElementById('retry-panorama-btn').addEventListener('click', retryPanorama);
@@ -123,6 +133,7 @@ function initEventListeners() {
         destroyMainMap();
         destroyFinalMap();
         showScreen('start-screen');
+        initDailyButton();
     });
     document.getElementById('final-leaderboard-btn').addEventListener(
         'click', () => openLeaderboard({ fromGame: true })
@@ -330,22 +341,22 @@ function syncMovementControl() {
  * прошло сегодняшний набор точек.
  */
 async function initDailyButton() {
+    const loadId = ++dailyInfoLoadId;
     const hint = document.getElementById('daily-hint');
     try {
         const { ok, data } = await api.dailyInfo();
-        if (!ok) return;
+        if (!ok || loadId !== dailyInfoLoadId) return;
 
         const parts = [];
         if (data.played) {
             parts.push(`Ты уже сыграл: ${data.your_score} ${plural(data.your_score, ['очко', 'очка', 'очков'])}`);
+            if (data.daily_unranked) parts.push('вне зачёта дня');
         }
         if (data.players_today > 0) {
             parts.push(`сегодня сыграли: ${data.players_today}`);
         }
-        if (parts.length) {
-            hint.textContent = parts.join(' · ');
-            hint.classList.remove('hidden');
-        }
+        hint.textContent = parts.join(' · ');
+        hint.classList.toggle('hidden', !parts.length);
     } catch (error) {
         console.error('Ошибка загрузки вызова дня:', error);
     }
@@ -407,6 +418,7 @@ function leaveChallengeMode(message = null) {
     }
     document.getElementById('horseman-peek')?.classList.remove('hidden');
     window.history.replaceState(null, '', window.location.pathname);
+    if (message) offerResume();
 }
 
 /**
@@ -438,50 +450,63 @@ function showMapsWarning(text) {
     warning.textContent = text;
 }
 
-/**
- * Начало новой игры
- */
-async function startGame(opts = {}) {
-    if (state.gameStarting) return;
-    state.gameStarting = true;
-    stopRoundTimer();
-    document.getElementById('start-btn').disabled = true;
-    document.getElementById('daily-btn').disabled = true;
-    const playerName = document.getElementById('player-name').value.trim() || randomPlayerName();
-    document.getElementById('player-name').value = playerName;
+/** Создаём новую партию только после успешной загрузки SDK панорам.
+ * Продолжению уже начатой игры SDK может не понадобиться (повтор ответа, итоги). */
+async function createGame(opts) {
     try {
-        localStorage.setItem('playerName', playerName);
+        await ymapsV2Ready();
+    } catch (error) {
+        showMapsWarning(PANORAMAS_UNAVAILABLE);
+        api.reportSdkUnavailable('v2');
+        return null;
+    }
+    document.querySelector('.api-warning')?.remove();
+
+    const input = document.getElementById('player-name');
+    input.value = input.value.trim() || randomPlayerName();
+    try {
+        localStorage.setItem('playerName', input.value);
     } catch (e) {
         // localStorage недоступен — не страшно
     }
+    return api.startGame({
+        player_name: input.value,
+        difficulty: settings.difficulty,
+        district_id: settings.difficulty === 'district' ? settings.districtId : null,
+        time_limit: settings.timeLimit || (opts.chase ? CHASE_TIME_LIMIT : null),
+        no_move: settings.noMove,
+        challenge_token: opts.chase ? null : state.challengeToken,
+        daily: !!opts.daily
+    });
+}
+
+/** Начало новой игры или возврат в партию этой вкладки. */
+async function startGame(opts = {}) {
+    if (state.gameStarting) return;
+    const offer = opts.resume ? resumeOffer() : null;
+    if (opts.resume && !offer) return;
+    if (offer?.chase) resumeChaseSound();
+    state.gameStarting = true;
+    stopRoundTimer();
+    document.getElementById('start-btn').disabled = true;
+    document.getElementById('resume-btn').disabled = true;
+    document.getElementById('daily-btn').disabled = true;
 
     try {
-        // Без SDK панорам игру не сыграть: не создаём её на сервере и честно
-        // говорим почему. ymapsV2Ready сам пробует перезагрузить упавший SDK.
-        try {
-            await ymapsV2Ready();
-        } catch (error) {
-            showMapsWarning(PANORAMAS_UNAVAILABLE);
-            api.reportSdkUnavailable('v2');
+        const response = offer ? await api.resume(offer.token) : await createGame(opts);
+        if (!response) return;
+        const { ok, status, data } = response;
+        if (offer && (!ok || !data.available)) {
+            if (ok || status === 409) forgetGame();
+            showToast(data?.error || 'Эту игру больше нельзя продолжить');
             return;
         }
-        document.querySelector('.api-warning')?.remove();
-
-        const { ok, status, data } = await api.startGame({
-            player_name: playerName,
-            difficulty: settings.difficulty,
-            district_id: settings.difficulty === 'district' ? settings.districtId : null,
-            // Режим погони сам выставляет таймер; без лимита её не бывает.
-            time_limit: settings.timeLimit || (opts.chase ? CHASE_TIME_LIMIT : null),
-            no_move: settings.noMove,
-            // Погоня — своя игра, а не способ сыграть челлендж.
-            challenge_token: opts.chase ? null : state.challengeToken,
-            daily: !!opts.daily
-        });
 
         // Вызов дня уже сыгран сегодня — показываем счёт и топ дня
         if (status === 409 && data && data.already_played) {
-            showToast(`Сегодня ты уже играл: ${data.total_score} ${plural(data.total_score, ['очко', 'очка', 'очков'])}`);
+            showToast(`Сегодня ты уже играл: ${data.total_score} ${plural(data.total_score, ['очко', 'очка', 'очков'])}` +
+                (data.daily_unranked ? ' · вне зачёта дня' : ''));
+            state.leaderboardFromFinal = false;
             state.lbState.period = 'daily';
             syncLeaderboardFilters();
             showLeaderboard();
@@ -494,12 +519,18 @@ async function startGame(opts = {}) {
         }
         if (!ok) {
             alert('Ошибка: ' + (data ? data.error : status));
+            // POST /start повторять опасно. Если cookie уже установилась,
+            // можно подобрать созданную партию без второго старта.
+            if (response.networkError) offerResume(true);
             return;
         }
         state.finalResults = null;
+        const restored = restoreInput(data);
 
         // Правила игры — из ответа сервера; настройки игрока не трогаем.
         Object.assign(game, {
+            id: data.game_id,
+            token: data.game_token,
             totalRounds: data.total_rounds,
             totalScore: data.total_score || 0, // >0 при возврате в недоигранный вызов дня
             difficulty: data.difficulty,
@@ -507,9 +538,18 @@ async function startGame(opts = {}) {
             timeLimit: data.time_limit || 0,
             noMove: !!data.no_move,
             daily: !!data.daily,
+            dailyUnranked: !!data.daily_unranked,
             // Погоня рисует отсчёт таймера: без лимита ей нечего показывать.
-            chase: !!opts.chase && !!data.time_limit,
+            chase: !!(opts.chase || restored.chase) && !!data.time_limit,
         });
+        if (data.game_over) {
+            // Если загрузка итогов сорвётся, кнопка останется для повтора.
+            await showFinalResults();
+            return;
+        }
+        hideResumeButton();
+        state.pendingGuess = restored.pending || null;
+        rememberGame(restored.draft);
         setChaseGame(game.chase);
         discardPreloaded(state.preloaded);
         state.preloaded = null;
@@ -525,9 +565,11 @@ async function startGame(opts = {}) {
         destroyFinalMap();
 
         // Метрика: какие режимы реально играют
-        reachGoal(game.daily ? 'daily_start'
-                : state.challengeToken ? 'challenge_accept' : 'game_start');
-        if (game.chase) reachGoal('halloween_start');
+        if (!data.resumed) {
+            reachGoal(game.daily ? 'daily_start'
+                    : state.challengeToken ? 'challenge_accept' : 'game_start');
+            if (game.chase) reachGoal('halloween_start');
+        }
 
         // Челлендж одноразовый: следующая игра с этими же точками не имеет
         // смысла — игрок их уже видел. Возвращаем обычный стартовый экран.
@@ -537,6 +579,18 @@ async function startGame(opts = {}) {
         document.getElementById('total-score').textContent = String(game.totalScore);
 
         showScreen('game-screen');
+
+        if (state.pendingGuess) {
+            // Ответ зафиксирован до перезагрузки. Сервер всё ещё ждёт его
+            // в этом же раунде. Не даём поставить новый маркер или начать таймер.
+            state.currentLocation = data.location;
+            state.currentRoundId = data.location.round_id;
+            document.getElementById('current-round').textContent = data.location.round;
+            showLoadingOverlay('Отправляем сохранённый ответ…');
+            initGuessMapWithRecovery();
+            retryGuess();
+            return;
+        }
 
         // Панорама — главный контент раунда. Она начинает грузиться сразу, а
         // карта выбора инициализируется параллельно и не держит первый кадр.
@@ -549,6 +603,7 @@ async function startGame(opts = {}) {
     } finally {
         state.gameStarting = false;
         document.getElementById('start-btn').disabled = false;
+        document.getElementById('resume-btn').disabled = false;
         // В режиме погони вызов дня остаётся неактивным.
         document.getElementById('daily-btn').disabled = chaseModeOn();
     }
@@ -560,6 +615,7 @@ async function initGuessMapWithRecovery() {
         const initialized = await initMap();
         if (!initialized) return;
         resetMapForNewRound();
+        if (state.roundInteractive) restoreMarker();
     } catch (mapError) {
         if (!document.getElementById('game-screen').classList.contains('active')) return;
         console.error('Ошибка инициализации карты:', mapError);
@@ -579,7 +635,10 @@ async function initGuessMapWithRecovery() {
 async function loadCurrentLocation(locationOverride = null) {
     // Защита от параллельного запуска (двойной клик, поспешный повтор):
     // две одновременные загрузки панорамы оставляют пустой экран
-    if (state.roundLoading) return;
+    if (state.roundLoading || state.pendingGuess) return;
+    const loadId = ++state.roundLoadId;
+    stopRoundTimer();
+    state.roundDeadline = null;
     state.roundLoading = true;
     state.roundInteractive = false;
     document.getElementById('guess-btn').disabled = true;
@@ -600,6 +659,7 @@ async function loadCurrentLocation(locationOverride = null) {
             state.currentLocation = null;
             state.currentRoundId = null;
             const response = await api.getLocation();
+            if (loadId !== state.roundLoadId) return;
             data = response.data;
 
             if (data && data.game_over) {
@@ -620,6 +680,7 @@ async function loadCurrentLocation(locationOverride = null) {
 
         state.currentLocation = data;
         state.currentRoundId = data.round_id;
+        const resumeDeadline = Number.isFinite(data.remaining_ms) ? Date.now() + data.remaining_ms : null;
         document.getElementById('current-round').textContent = data.round;
 
         // «Вернуться к началу» бессмысленна, когда ходить нельзя
@@ -634,6 +695,7 @@ async function loadCurrentLocation(locationOverride = null) {
         }
 
         const loaded = await loadPanorama(data, matchingPreload);
+        if (loadId !== state.roundLoadId) return;
         if (!loaded.ok) {
             if (loaded.location) state.currentLocation = loaded.location;
             return;
@@ -641,31 +703,44 @@ async function loadCurrentLocation(locationOverride = null) {
 
         state.currentLocation = loaded.location;
         state.currentRoundId = loaded.location.round_id;
+        if (loaded.location.daily_unranked && !game.dailyUnranked) {
+            showToast('Панорама заменена. Можно доиграть вне зачёта дня.');
+            game.dailyUnranked = true;
+        }
         state.roundInteractive = true;
+        restoreMarker();
         document.getElementById('guess-btn').disabled = !state.guessCoords;
         // Первый кадр уже нарисован: интерфейс и локальный отсчёт доступны
         // немедленно, даже если подтверждение сервера идёт по плохой сети.
-        startRoundTimer(loaded.deadlineMs);
+        const deadline = Math.min(...[savedDeadline(), resumeDeadline, loaded.deadlineMs]
+            .filter(Number.isFinite));
+        startRoundTimer(Number.isFinite(deadline) ? deadline : null);
         if (loaded.readyPromise) {
             loaded.readyPromise.then(ready => {
+                if (!state.roundInteractive || state.guessSubmitting ||
+                        loaded.loadId !== state.roundLoadId ||
+                        state.currentRoundId !== loaded.location.round_id ||
+                        !document.getElementById('game-screen').classList.contains('active')) return;
+                if (ready.data?.reason === 'stale_location') {
+                    resyncChangedLocation();
+                    return;
+                }
                 // Остаток, а не серверный epoch: часы устройства могут
                 // отличаться от серверных на минуты.
                 const remainingMs = ready && ready.ok && ready.data
                     ? ready.data.remaining_ms : null;
-                if (Number.isFinite(remainingMs) && state.roundInteractive &&
-                        !state.guessSubmitting &&
-                        loaded.loadId === state.roundLoadId &&
-                        state.currentRoundId === loaded.location.round_id &&
-                        document.getElementById('game-screen').classList.contains('active')) {
-                    startRoundTimer(Date.now() + remainingMs);
+                if (Number.isFinite(remainingMs)) {
+                    // Долгая доставка /ready не должна дарить дополнительное время.
+                    startRoundTimer(Math.min(state.roundDeadline, Date.now() + remainingMs));
                 }
             });
         }
     } catch (error) {
+        if (loadId !== state.roundLoadId) return;
         console.error('Ошибка загрузки локации:', error);
         showLoadingOverlay('Ошибка загрузки', { retry: true });
     } finally {
-        state.roundLoading = false;
+        if (loadId === state.roundLoadId) state.roundLoading = false;
     }
 }
 
@@ -674,9 +749,26 @@ function retryPanorama() {
     loadCurrentLocation(state.currentLocation);
 }
 
+function resyncChangedLocation() {
+    // У другого участника до первого /ready пропала общая панорама дня.
+    // Сервер отказал старой версии, поэтому старую отметку переносить нельзя.
+    state.pendingGuess = null;
+    rememberGame();
+    destroyPanoramaPlayer();
+    showToast('Место раунда изменилось. Загружаем новую панораму.');
+    loadCurrentLocation();
+}
+
 /** Возврат к прежним настройкам из неудачного поиска панорамы. */
 function returnToSettings() {
     stopRoundTimer();
+    endChase();
+    clearTimeout(state.guessRetryTimer);
+    state.guessSubmitting = false;
+    state.pendingGuess = null;
+    state.roundDeadline = null;
+    document.getElementById('guess-recovery').classList.add('hidden');
+    document.getElementById('guess-btn').textContent = 'Ответ';
     state.roundInteractive = false;
     state.roundLoading = false;
     state.currentLocation = null;
@@ -695,6 +787,7 @@ function returnToSettings() {
     destroyFinalMap();
     syncSettingsControls();
     showScreen('start-screen');
+    offerResume();
     document.getElementById('district-picker-btn').focus();
 }
 
@@ -754,7 +847,8 @@ function startRoundTimer(deadlineMs = null) {
         return;
     }
 
-    state.roundDeadline = deadlineMs || (Date.now() + game.timeLimit * 1000);
+    state.roundDeadline = deadlineMs ?? (Date.now() + game.timeLimit * 1000);
+    rememberDeadline();
     state.lastTimerSecond = null;
     chip.classList.remove('hidden', 'timer-low');
     state.roundTimerInterval = setInterval(updateTimerDisplay, 250);
@@ -795,12 +889,9 @@ function stopRoundTimer() {
  * Если точка отмечена — обычная догадка, нет — раунд завершается с 0 очков.
  */
 function onRoundTimeExpired() {
+    if (!state.roundInteractive || state.pendingGuess) return;
     if (game.chase) chaseCaught();
-    if (state.guessCoords) {
-        submitGuess();
-    } else {
-        sendGuess({ timed_out: true });
-    }
+    sendGuess(state.guessCoords || { timed_out: true }, true);
 }
 
 // --------------------------------------------------------------------------
@@ -809,6 +900,10 @@ function onRoundTimeExpired() {
 
 function submitGuess() {
     if (!state.roundInteractive) return;
+    if (state.roundDeadline && Date.now() >= state.roundDeadline) {
+        onRoundTimeExpired();
+        return;
+    }
     if (!state.guessCoords) {
         alert('Отметьте точку на карте!');
         return;
@@ -820,60 +915,91 @@ function submitGuess() {
 /**
  * Единая точка отправки догадки (клик по кнопке или истечение таймера)
  */
-async function sendGuess(payload) {
-    if (state.guessSubmitting) return;
-    state.guessSubmitting = true;
+function sendGuess(payload, expired = false) {
+    if (state.pendingGuess) return;
+    state.roundInteractive = false;
     document.getElementById('guess-btn').disabled = true;
     stopRoundTimer();
     if (game.chase) endChase();
 
-    let retryTimedOut = false;
-    const roundId = state.currentRoundId;
+    const request = {
+        ...payload, round_id: state.currentRoundId,
+        location_version: state.currentLocation.location_version
+    };
+    if (state.actualPoint) {
+        request.panorama_latitude = state.actualPoint[0];
+        request.panorama_longitude = state.actualPoint[1];
+    }
+    state.pendingGuess = request;
+    rememberGame();
+    deliverGuess(expired);
+}
+
+function retryGuess() {
+    if (state.pendingGuess && !state.guessSubmitting) deliverGuess(false);
+}
+
+/** До подтверждения сервером все попытки отправляют один и тот же снимок.
+ * Даже если первый POST успел записаться, повтор вернёт исходный результат.
+ */
+async function deliverGuess(autoRetry) {
+    const payload = state.pendingGuess;
     const loadId = state.roundLoadId;
+    const isCurrent = () => state.pendingGuess === payload && state.roundLoadId === loadId;
+    state.guessSubmitting = true;
+    clearTimeout(state.guessRetryTimer);
+    const recovery = document.getElementById('guess-recovery');
+    const retry = document.getElementById('retry-guess-btn');
+    const guess = document.getElementById('guess-btn');
+    guess.textContent = 'Отправляем…';
+    retry.disabled = true;
+    retry.textContent = 'Отправляем…';
+    let response;
     try {
-        const requestPayload = {
-            ...payload, round_id: roundId,
-            location_version: state.currentLocation?.location_version
-        };
-        // Проверяемый actual point попадает в ту же транзакцию /guess: счёт
-        // всегда считается по той съёмке, которую видел игрок.
-        if (state.actualPoint) {
-            requestPayload.panorama_latitude = state.actualPoint[0];
-            requestPayload.panorama_longitude = state.actualPoint[1];
-        }
-        let response = await api.guess(requestPayload);
+        response = await api.guess(payload);
+        if (!isCurrent()) return;
         if (response.status === 409 && response.data?.reason === 'round_not_started') {
             // Фоновый /ready потерялся в сети, а игра с таймером без него
             // ответ не принимает. Отмечаем показ и повторяем тот же ответ.
-            const ready = await api.roundReady(roundId, requestPayload.location_version);
-            if (ready.ok) response = await api.guess(requestPayload);
-        }
-        const { ok, data, networkError } = response;
-        if (ok) {
-            showRoundResult(data);
-        } else {
-            const message = data && data.error ? data.error : 'Ответ не отправлен';
-            showToast(message);
-            retryTimedOut = !!payload.timed_out && !!networkError;
-            if (!retryTimedOut) {
-                document.getElementById('guess-btn').disabled = !state.guessCoords;
-                if (game.timeLimit && state.roundDeadline > Date.now()) {
-                    startRoundTimer(state.roundDeadline);
-                }
-            }
+            const ready = await api.roundReady(payload.round_id, payload.location_version);
+            if (!isCurrent()) return;
+            response = ready.ok ? await api.guess(payload) : ready;
         }
     } catch (error) {
         console.error('Ошибка отправки ответа:', error);
-        showToast('Не удалось отправить ответ');
-        document.getElementById('guess-btn').disabled = !state.guessCoords;
     } finally {
-        state.guessSubmitting = false;
-        if (retryTimedOut) {
-            setTimeout(() => {
-                if (roundId === state.currentRoundId && loadId === state.roundLoadId &&
-                        state.roundInteractive) sendGuess(payload);
-            }, 1200);
-        }
+        if (isCurrent()) state.guessSubmitting = false;
+    }
+    if (!isCurrent()) return;
+    guess.textContent = 'Ответ';
+    if (response?.ok) {
+        recovery.classList.add('hidden');
+        state.pendingGuess = null;
+        rememberGame();
+        hideLoadingOverlay();
+        showRoundResult(response.data);
+        return;
+    }
+    if (response?.data?.reason === 'stale_location') {
+        recovery.classList.add('hidden');
+        resyncChangedLocation();
+        return;
+    }
+    const message = typeof response?.data?.error === 'string'
+        ? response.data.error : 'Нет подтверждения от сервера';
+    const unavailable = response?.data?.reason === 'game_unavailable';
+    document.getElementById('guess-error').textContent = unavailable
+        ? message : message.replace(/[.]$/, '') +
+            '. Ответ сохранён в этой вкладке. Попробуй отправить его ещё раз.';
+    retry.disabled = false;
+    retry.textContent = 'Повторить отправку';
+    retry.classList.toggle('hidden', unavailable);
+    recovery.classList.remove('hidden');
+    (unavailable ? document.getElementById('guess-back-btn') : retry).focus({ preventScroll: true });
+    if (autoRetry && (response?.networkError || response?.status >= 500)) {
+        state.guessRetryTimer = setTimeout(() => {
+            if (isCurrent()) retryGuess();
+        }, 1200);
     }
 }
 
@@ -891,6 +1017,8 @@ function showRoundResult(data) {
 
     game.totalScore = data.total_score;
     document.getElementById('total-score').textContent = data.total_score;
+    game.dailyUnranked = !!data.daily_unranked;
+    document.getElementById('round-unranked').classList.toggle('hidden', !game.dailyUnranked);
 
     // Сохранённый адрес или новый запрос через клиентский JS API v2.
     // Сам адрес — ссылка на панораму этого места в Яндекс Картах.
@@ -1069,8 +1197,10 @@ async function showFinalResults() {
         });
 
         showChallengeCompare(data.challenge);
+        document.getElementById('final-unranked').classList.toggle('hidden', !data.daily_unranked);
         showChallengeButton(data.challenge_token, data.total_score);
         showScreen('final-screen');
+        forgetGame();
 
         // Карта и статистика — после показа экрана (карте нужен размер контейнера)
         renderFinalMap(data.rounds || []);
@@ -1096,7 +1226,9 @@ function showChallengeCompare(challenge) {
     }
 
     let verdict;
-    if (challenge.your_score > challenge.opponent_score) {
+    if (challenge.locations_changed) {
+        verdict = 'Набор панорам изменился. Условия разные, поэтому победителя не определяем.';
+    } else if (challenge.your_score > challenge.opponent_score) {
         verdict = '🏆 Ты победил!';
     } else if (challenge.your_score < challenge.opponent_score) {
         verdict = 'Соперник оказался точнее';
@@ -1118,13 +1250,14 @@ function showChallengeCompare(challenge) {
  * Топ сегодняшнего вызова дня на финальном экране (если игра была daily)
  */
 async function showDailyTop(isDaily) {
+    const results = state.finalResults;
     const block = document.getElementById('daily-top');
     block.classList.add('hidden');
     if (!isDaily) return;
 
     try {
         const { ok, data } = await api.dailyLeaderboard();
-        if (!ok || !data.leaderboard || !data.leaderboard.length) return;
+        if (state.finalResults !== results || !ok || !data.leaderboard?.length) return;
 
         const rows = data.leaderboard.slice(0, 5).map(e =>
             `<div class="dt-row"><span>${e.rank}. ${escapeHtml(e.player_name)}</span><strong>${e.total_score}</strong></div>`
@@ -1178,13 +1311,14 @@ async function shareChallengeLink() {
  * Статистика игрока по имени на финальном экране
  */
 async function loadPlayerStats(playerName) {
+    const results = state.finalResults;
     const block = document.getElementById('player-stats');
     block.classList.add('hidden');
     if (!playerName) return;
 
     try {
         const { ok, data } = await api.playerStats(playerName);
-        if (!ok) return;
+        if (!ok || state.finalResults !== results) return;
         // Одна игра — статистика ещё ни о чём не говорит
         if (!data.games || data.games < 2) return;
 

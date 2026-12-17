@@ -19,6 +19,7 @@
  */
 
 import { initSound, playFlood, chaseSound, endChaseSound, caughtSound } from './halloween-sound.js';
+export { resumeChaseSound } from './halloween-sound.js';
 
 export const CHASE_TIME_LIMIT = 60;
 

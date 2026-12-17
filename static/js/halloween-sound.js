@@ -119,6 +119,11 @@ export function playFlood(entering) {
     ROUND_FILES.forEach(decode);
 }
 
+/** После перезагрузки звук разрешает клик «Продолжить игру», без волны. */
+export function resumeChaseSound() {
+    if (soundOn && base && ensureContext()) ROUND_FILES.forEach(decode);
+}
+
 /** Тик погони: progress — доля прошедшего времени, remainingMs — остаток. */
 export function chaseSound(progress, remainingMs) {
     if (!soundOn || !ctx) return;

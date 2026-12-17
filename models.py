@@ -19,8 +19,8 @@ def utcnow():
 class GameSession(db.Model):
     """Игровая сессия.
 
-    Всё состояние игры (точки раундов, текущий раунд) хранится на сервере:
-    в cookie-сессии клиента остаётся только id игры. Cookie Flask подписана,
+    Всё состояние игры (точки раундов, текущий раунд) хранится на сервере.
+    Вкладка хранит подписанный идентификатор партии. Cookie Flask подписана,
     но не зашифрована — храни мы точки в ней, игрок мог бы просто декодировать
     base64 и прочитать ответ.
     """
@@ -52,6 +52,10 @@ class GameSession(db.Model):
     challenged_from_id = db.Column(db.Integer, db.ForeignKey('game_sessions.id'))
     # Дата ежедневного вызова, если игра сыграна в нём (для лидерборда дня).
     daily_date = db.Column(db.Date, index=True)
+    # Если пришлось заменить уже показанное другим место, игрок доигрывает
+    # вне дневного зачёта. Дата и единственная попытка при этом сохраняются.
+    daily_unranked = db.Column(db.Boolean, nullable=False, default=False,
+                               server_default=db.false())
     # Режим «без перемещения»: по панораме нельзя ходить, только осматриваться.
     no_move = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=utcnow)

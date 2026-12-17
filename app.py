@@ -9,8 +9,9 @@ import unicodedata
 from datetime import timedelta, timezone
 
 from flask import (Flask, g, render_template, jsonify, request, session,
-                   send_file, send_from_directory)
+                   send_file, send_from_directory, url_for)
 from flask.logging import default_handler
+from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.exceptions import BadRequest, HTTPException
 from dotenv import load_dotenv
@@ -33,7 +34,8 @@ from game_logic import (
 )
 from pool import (choose_round_candidates, add_verified_point, is_pool_point,
                   mark_point_failed)
-from daily import DAILY_DIFFICULTY, MSK, today_msk, get_or_create_daily, daily_points
+from daily import (DAILY_DIFFICULTY, MSK, today_msk, get_or_create_daily, daily_points,
+                   lock_daily, replace_daily_point, check_daily_target)
 from stats import difficulty_percentile
 from halloween import halloween_active
 from districts import (
@@ -69,6 +71,9 @@ if SECRET_KEY.strip() in _PLACEHOLDER_SECRET_KEYS:
         raise RuntimeError('SECRET_KEY не задан: укажите случайный ключ в .env')
     SECRET_KEY = secrets.token_hex(32)
 app.config['SECRET_KEY'] = SECRET_KEY
+# Отдельная область подписи. Токен доступа к одной партии нельзя использовать
+# как cookie Flask или как публичную ссылку-вызов (и наоборот).
+game_tokens = URLSafeTimedSerializer(SECRET_KEY, salt='game-tab-v1')
 # Брендинг переключается независимо от debug-режима: dev-сайт получает
 # экспериментальные иконки только при явном FAVICON_VARIANT=dev. Любое другое
 # значение безопасно оставляет production-набор.
@@ -255,8 +260,8 @@ def _parse_requested_territory(data):
 
 
 def _current_game(*, lock=False):
-    """Игровая сессия текущего игрока (по game_id из подписанной cookie)."""
-    game_id = session.get('game_id')
+    """Вкладка явно выбирает партию. Прежние клиенты используют cookie."""
+    game_id = g.tab_game_id if 'tab_game_id' in g else session.get('game_id')
     if not game_id:
         return None
     if lock:
@@ -303,6 +308,10 @@ def _load_active_round():
     return game, rnd, None
 
 
+def _remaining_ms(deadline):
+    return max(0, int((deadline - utcnow()).total_seconds() * 1000))
+
+
 def _location_payload(game, rnd):
     """Публичные данные точки, достаточные клиенту для поиска панорамы."""
     payload = {
@@ -326,6 +335,37 @@ def _location_payload(game, rnd):
     }
     if game.difficulty == DISTRICT_MODE:
         payload['district_id'] = game.district_id
+    if game.daily_date is not None:
+        payload['daily'] = True
+        payload['daily_unranked'] = game.daily_unranked
+    if rnd.started_at is not None and game.time_limit:
+        deadline = _aware_utc(rnd.started_at) + timedelta(seconds=game.time_limit)
+        payload['remaining_ms'] = _remaining_ms(deadline)
+    return payload
+
+
+def _game_payload(game, *, resumed=False):
+    """Один контракт для новой, возобновлённой и ежедневной игры."""
+    payload = {
+        'game_id': game.id,
+        'game_token': game_tokens.dumps(game.id),
+        'player_name': game.player_name,
+        'total_rounds': ROUNDS_PER_GAME,
+        'total_score': game.total_score or 0,
+        'time_limit': game.time_limit,
+        'no_move': bool(game.no_move),
+        'daily': game.daily_date is not None,
+        'daily_unranked': game.daily_unranked,
+        'resumed': resumed,
+        'game_over': game.completed_at is not None,
+        **_territory_payload(game.difficulty, game.district_id),
+    }
+    if not payload['game_over']:
+        active = GameRound.query.filter_by(
+            session_id=game.id, round_number=(game.current_round or 0) + 1,
+        ).first()
+        if active is not None:
+            payload['location'] = _location_payload(game, active)
     return payload
 
 
@@ -339,6 +379,10 @@ def _round_from_payload(data, *, allow_answered=False, require_active=True):
         return None, None, (jsonify({'error': 'Игра не начата'}), 400)
 
     round_id = _integer_field(data, 'round_id', minimum=1)
+    if game.daily_date is not None:
+        # Игра и день заблокированы до чтения версии точки. В другой партии
+        # могли синхронно заменить ещё не показанное место этого раунда.
+        g.daily_challenge = lock_daily(game.daily_date)
     rnd = db.session.get(GameRound, round_id)
     if rnd is None or rnd.session_id != game.id:
         return None, None, (jsonify({'error': 'Раунд устарел или не найден'}), 409)
@@ -482,6 +526,7 @@ def _round_result_payload(game, rnd, *, replayed=False, percentile=None):
         'total_score': game.total_score or 0,
         'round': rnd.round_number,
         'is_game_over': game_over,
+        'daily_unranked': game.daily_unranked,
         'replayed': replayed,
     }
     # Потерянный ответ можно безопасно повторить: если игра всё ещё ровно на
@@ -538,10 +583,32 @@ def _start_request_timer():
         g.api_started_at = time.perf_counter()
 
 
+@app.before_request
+def _select_tab_game():
+    """Неверный явный токен никогда не переключает вкладку на игру из cookie."""
+    if not request.path.startswith('/api/game/') or request.endpoint == 'start_game':
+        return
+    token = request.headers.get('X-Game-Token')
+    if token is None:
+        return
+    try:
+        g.tab_game_id = game_tokens.loads(
+            token, max_age=int(app.permanent_session_lifetime.total_seconds()),
+        )
+    except BadData:
+        return jsonify({
+            'error': 'Доступ к этой партии истёк. Начните новую игру.',
+            'reason': 'game_unavailable',
+        }), 409
+
+
 @app.after_request
 def _report_request_timing(response):
     """Отделить медленный сервер от медленного SDK/тайлов в диагностике."""
-    if request.path.startswith('/static/') and request.args.get('v'):
+    if request.path.startswith('/api/game/'):
+        # Результаты, координаты текущего раунда и доступ вкладки приватны.
+        response.headers['Cache-Control'] = 'private, no-store'
+    elif request.path.startswith('/static/') and request.args.get('v'):
         # CSS и entry-модуль имеют версию ассетов в URL: повторный визит не
         # должен даже ревалидировать их. Импорты без версии остаются no-cache.
         response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
@@ -573,7 +640,7 @@ def inject_asset_version():
     important_assets = (
         'css/style.css', 'js/main.js', 'js/districts.js',
         'js/panorama.js', 'js/maps.js',
-        'js/api.js', 'js/state.js', 'js/utils.js', 'js/sdk.js',
+        'js/api.js', 'js/state.js', 'js/utils.js', 'js/sdk.js', 'js/resume.js',
         'js/halloween.js', 'js/halloween-sound.js',
         'img/halloween/horseman-peek.webp', 'img/halloween/horseman-chase.webp',
         'img/halloween/logo-night.svg',
@@ -640,6 +707,7 @@ def index():
 
     return render_template('index.html',
                            yandex_api_key=YANDEX_MAPS_API_KEY,
+                           resume_url=url_for('resume_game'),
                            metrika_id=METRIKA_ID,
                            halloween=halloween_active(HALLOWEEN_MODE),
                            og_title=og_title,
@@ -745,27 +813,12 @@ def start_game():
                         'error': 'Сегодня ты уже играл в вызов дня',
                         'already_played': True,
                         'total_score': prev_game.total_score,
+                        'daily_unranked': prev_game.daily_unranked,
                     }), 409
                 # Недоигранный вызов — продолжаем его же
                 session['game_id'] = prev_game.id
-                active_round = GameRound.query.filter_by(
-                    session_id=prev_game.id,
-                    round_number=(prev_game.current_round or 0) + 1,
-                ).first()
-                resumed_payload = {
-                    'game_id': prev_game.id,
-                    'total_rounds': ROUNDS_PER_GAME,
-                    'time_limit': prev_game.time_limit,
-                    'daily': True,
-                    'resumed': True,
-                    'total_score': prev_game.total_score,
-                    'message': 'Продолжаем вызов дня!'
-                }
-                resumed_payload.update(_territory_payload(
-                    prev_game.difficulty, prev_game.district_id
-                ))
-                if active_round is not None:
-                    resumed_payload['location'] = _location_payload(prev_game, active_round)
+                resumed_payload = _game_payload(prev_game, resumed=True)
+                resumed_payload['message'] = 'Продолжаем вызов дня!'
                 return jsonify(resumed_payload)
         daily = get_or_create_daily()
         difficulty = DAILY_DIFFICULTY
@@ -817,6 +870,8 @@ def start_game():
     db.session.flush()  # получаем id до создания раундов
 
     if daily is not None:
+        # Между чтением набора и INSERT другая игра могла заменить точку.
+        daily = lock_daily(daily.date)
         for i, (lat, lon) in enumerate(daily_points(daily), start=1):
             # В молодом проекте набор дня мог быть сгенерирован случайно;
             # подтверждённые точки пула сразу фиксируют место съёмки.
@@ -877,28 +932,24 @@ def start_game():
         'да' if daily else 'нет', 'да' if source else 'нет',
     )
 
-    response = {
-        'game_id': game_session.id,
-        'total_rounds': ROUNDS_PER_GAME,
-        'time_limit': time_limit,
-        'no_move': no_move,
-        'daily': daily is not None,
-        'message': 'Игра началась!'
-    }
-    response.update(_territory_payload(difficulty, district_id))
-    first_round = GameRound.query.filter_by(
-        session_id=game_session.id, round_number=1
-    ).first()
-    if first_round is not None:
-        # Экономим отдельный GET /location на первом кадре. Таймер начнёт
-        # отдельный /ready только после реального открытия панорамы.
-        response['location'] = _location_payload(game_session, first_round)
+    response = _game_payload(game_session)
+    response['message'] = 'Игра началась!'
     if source is not None:
         response['challenge'] = {
             'opponent_name': source.player_name,
             'opponent_score': source.total_score,
         }
     return jsonify(response)
+
+
+@app.get('/api/game/resume')
+def resume_game():
+    """Восстановление не создаёт игру, не меняет cookie и не запускает таймер."""
+    game = _current_game()
+    if game is None or (game.completed_at is not None and 'tab_game_id' not in g):
+        return jsonify({'available': False})
+    # После потери последнего ответа вкладка всё ещё может открыть итоги.
+    return jsonify(available=True, **_game_payload(game, resumed=True))
 
 
 @app.route('/api/game/location', methods=['GET'])
@@ -944,7 +995,7 @@ def round_ready():
         deadline_ms = int(deadline.timestamp() * 1000)
         # Часы устройства могут расходиться с сервером на минуты: клиент
         # отсчитывает этот остаток от своего времени, а не сравнивает epoch.
-        remaining_ms = max(0, int((deadline - utcnow()).total_seconds() * 1000))
+        remaining_ms = _remaining_ms(deadline)
     return jsonify({
         'success': True,
         'round_id': rnd.id,
@@ -987,6 +1038,10 @@ def skip_location():
         }), 409
 
     reason = str(data.get('reason') or 'no_coverage')[:30]
+    if (game.daily_date is not None or game.challenged_from_id is not None) and reason not in (
+            'no_coverage', 'duplicate_panorama', 'outside_city', 'outside_district'):
+        # Сетевые ошибки не меняют общий набор и не лишают игрока зачёта.
+        return jsonify(_location_payload(game, rnd))
     excluded_coords = [
         (other.gen_latitude, other.gen_longitude)
         for other in game.rounds
@@ -1063,6 +1118,8 @@ def skip_location():
     rnd.panorama_ready_ms = None
     rnd.panorama_attempts = None
     rnd.panorama_status = None
+    if game.daily_date is not None:
+        replace_daily_point(g.daily_challenge, game, rnd)
     db.session.commit()
 
     return jsonify(_location_payload(game, rnd))
@@ -1295,6 +1352,8 @@ def submit_guess():
         }), 409
 
     actual_lat, actual_lon = _scoring_point(rnd)
+    if game.daily_date is not None:
+        check_daily_target(game, rnd, (actual_lat, actual_lon))
 
     # Серверная проверка таймера: опоздавший ответ получает 0 очков
     # (запас — на сетевые задержки и загрузку панорамы).
@@ -1369,6 +1428,7 @@ def get_results():
     } for r in rounds]
 
     payload = {
+        'game_id': game.id,
         'player_name': game.player_name,
         'total_score': game.total_score,
         'max_possible_score': ROUNDS_PER_GAME * MAX_SCORE_PER_ROUND,
@@ -1376,6 +1436,7 @@ def get_results():
         'no_move': bool(game.no_move),
         'challenge_token': game.challenge_token if game.completed_at else None,
         'daily': game.daily_date is not None,
+        'daily_unranked': game.daily_unranked,
         'rounds': rounds_data
     }
     payload.update(_territory_payload(game.difficulty, game.district_id))
@@ -1384,10 +1445,15 @@ def get_results():
     if game.challenged_from_id:
         source = db.session.get(GameSession, game.challenged_from_id)
         if source is not None:
+            original = {r.round_number: _scoring_point(r) for r in source.rounds}
             payload['challenge'] = {
                 'opponent_name': source.player_name,
                 'opponent_score': source.total_score,
                 'your_score': game.total_score,
+                'locations_changed': any(
+                    r.skips or _scoring_point(r) != original.get(r.round_number)
+                    for r in rounds
+                ),
             }
 
     return jsonify(payload)
@@ -1420,6 +1486,7 @@ def daily_info():
         if prev_game is not None and prev_game.completed_at is not None:
             payload['played'] = True
             payload['your_score'] = prev_game.total_score
+            payload['daily_unranked'] = prev_game.daily_unranked
 
     return jsonify(payload)
 
@@ -1431,6 +1498,7 @@ def daily_leaderboard():
     date = today_msk()
     top = (GameSession.query
            .filter(GameSession.daily_date == date,
+                   GameSession.daily_unranked.is_(False),
                    GameSession.completed_at.isnot(None))
            .order_by(*LEADERBOARD_ORDER)
            .limit(10)

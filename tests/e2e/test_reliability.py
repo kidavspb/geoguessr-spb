@@ -1,0 +1,528 @@
+"""Возобновление, потерянные ответы и независимые партии в одном браузере."""
+import json
+import re
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import expect
+
+
+def _wait_round(page, number=1):
+    expect(page.locator('#current-round')).to_have_text(str(number))
+    expect(page.locator('#panorama-player .stub-pano')).to_be_visible(timeout=10000)
+    expect(page.locator('#photo-overlay')).to_be_hidden(timeout=10000)
+
+
+def _answer(page):
+    page.locator('#map').click(position={'x': 100, 'y': 100})
+    page.locator('#guess-btn').click()
+
+
+def _result(page):
+    expect(page.locator('#result-screen')).to_have_class(re.compile('active'), timeout=10000)
+
+
+def _stub_second_tab(page):
+    other = page.context.new_page()
+    stub = Path(__file__).with_name('ymaps_stub.js').read_text()
+    other.route('**/api-maps.yandex.ru/**', lambda route: route.fulfill(
+        status=200, content_type='application/javascript', body=stub))
+    return other
+
+
+@pytest.mark.parametrize('bad_body', ['{"score":', '{}', 'null', '[]', '{"round_id":-2}'])
+def test_damaged_success_replays_saved_guess(page, server, bad_body):
+    requests = []
+
+    def damaged(route):
+        requests.append(route.request.post_data_json)
+        response = route.fetch()
+        assert response.status == 200
+        if len(requests) == 1:
+            route.fulfill(status=200, content_type='application/json', body=bad_body)
+        else:
+            assert response.json()['replayed']
+            route.fulfill(response=response)
+
+    page.route('**/api/game/guess', damaged)
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+    assert len(requests) == 2 and requests[0] == requests[1]
+    page.locator('#next-round-btn').click()
+    _wait_round(page, 2)
+    assert page.evaluate('window.__ymapsStats.panoramaPlayersActive') == 1
+
+
+def test_repeated_bad_response_allows_retrying_only_original_answer(page, server):
+    sent = []
+
+    def broken(route):
+        sent.append(route.request.post_data_json)
+        route.fetch()
+        route.fulfill(status=200, content_type='application/json', body='{"ok":')
+
+    page.route('**/api/game/guess', broken)
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    expect(page.locator('#retry-guess-btn')).to_be_visible()
+    assert len(sent) == 2
+    assert page.evaluate('window.__ymapsStats.panoramaPlayersActive') == 1
+    expect(page.locator('#guess-btn')).to_be_disabled()
+    page.unroute('**/api/game/guess')
+    with page.expect_response('**/api/game/guess') as response:
+        page.locator('#retry-guess-btn').click()
+    assert response.value.request.post_data_json == sent[0]
+    assert response.value.json()['replayed']
+    _result(page)
+
+
+def _short_ready(route):
+    response = route.fetch()
+    data = response.json()
+    data['remaining_ms'] = 1800
+    route.fulfill(response=response, json=data)
+
+
+@pytest.mark.parametrize('marked', [True, False])
+def test_timeout_freezes_the_submission_until_recovery(page, server, marked):
+    sent = []
+
+    def lose(route):
+        sent.append(route.request.post_data_json)
+        if len(sent) < 3:
+            route.abort()
+        else:
+            route.continue_()
+
+    page.route('**/api/game/ready', _short_ready)
+    page.route('**/api/game/guess', lose)
+    page.goto(server)
+    page.locator('label[for="timer-60"]').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    if marked:
+        page.locator('#map').click(position={'x': 100, 'y': 100})
+    expect(page.locator('#retry-guess-btn')).to_be_visible(timeout=8000)
+    expect(page.locator('#timer-value')).to_have_text('0:00')
+    expect(page.locator('#guess-btn')).to_be_disabled()
+    # Поздний click SDK не должен сдвинуть ни маркер, ни отправляемую точку.
+    page.locator('#map').dispatch_event('click', {'clientX': 123, 'clientY': 456})
+    coords = page.evaluate("async () => (await import('/static/js/state.js')).state.guessCoords")
+    if marked:
+        assert coords == {key: sent[0][key] for key in ('latitude', 'longitude')}
+        assert not sent[0].get('timed_out')
+    else:
+        assert coords is None and sent[0]['timed_out']
+    _result(page)
+    assert len(sent) == 3 and sent[0] == sent[1] == sent[2]
+
+
+def test_two_tabs_and_reload_keep_first_game_and_score(page, server):
+    starts = []
+    page.on('request', lambda req: starts.append(req) if req.url.endswith('/api/game/start') else None)
+    page.goto(server)
+    page.locator('#player-name').fill('Первая вкладка')
+    page.locator('#district-picker-btn').click()
+    page.locator('#district-list').select_option('petrogradsky')
+    page.locator('#district-confirm-btn').click()
+    page.locator('label[for=timer-180]').click()
+    page.get_by_role('switch').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+    score = page.locator('#result-score').inner_text()
+    other = _stub_second_tab(page)
+    other.goto(server)
+    other.locator('#player-name').fill('Вторая вкладка')
+    other.locator('#start-btn').click()
+    _wait_round(other)
+
+    page.reload()
+    expect(page.locator('#resume-btn')).to_be_visible()
+    page.locator('#resume-btn').click()
+    _wait_round(page, 2)
+    expect(page.locator('#total-score')).to_have_text(score)
+    expect(page.locator('#pano-home')).to_be_hidden()
+    expect(page.locator('#timer-chip')).to_be_visible()
+    assert page.evaluate("async () => (await import('/static/js/state.js')).state.game.districtId") == 'petrogradsky'
+    assert len(starts) == 1
+    for n in range(2, 6):
+        _wait_round(page, n)
+        _answer(page)
+        _result(page)
+        page.locator('#next-round-btn').click()
+    expect(page.locator('#rounds-summary .round-item')).to_have_count(5)
+    assert page.evaluate("async () => (await import('/static/js/state.js')).state.finalResults.player_name") == 'Первая вкладка'
+    page.locator('#home-btn').click()
+    expect(page.locator('#resume-btn')).to_be_hidden()
+
+    _answer(other)
+    _result(other)
+    other.locator('#next-round-btn').click()
+    _wait_round(other, 2)
+    other.close()
+
+
+def test_reload_after_expiry_cannot_grant_another_minute(page, server):
+    page.goto(server)
+    page.locator('label[for=timer-60]').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    page.reload()
+
+    def expired(route):
+        response = route.fetch()
+        data = response.json()
+        data['location']['remaining_ms'] = 0
+        route.fulfill(response=response, json=data)
+
+    page.route('**/api/game/resume', expired)
+    page.route('**/api/game/ready', lambda route: route.abort())
+    with page.expect_request('**/api/game/guess') as guess:
+        page.locator('#resume-btn').click()
+    assert guess.value.post_data_json['timed_out']
+    _result(page)
+    expect(page.locator('#result-score')).to_have_text('0')
+
+
+def test_saved_marker_and_failed_submission_survive_reload(page, server):
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    page.locator('#map').click(position={'x': 100, 'y': 100})
+    read_marker = "async () => (await import('/static/js/state.js')).state.guessCoords"
+    original = page.evaluate(read_marker)
+    page.reload()
+    page.locator('#resume-btn').click()
+    _wait_round(page)
+    assert page.evaluate(read_marker) == original
+    expect(page.locator('#map .stub-marker')).to_have_count(1)
+    sent = []
+
+    def interrupted(route):
+        sent.append(route.request.post_data_json)
+        route.abort()
+
+    page.route('**/api/game/guess', interrupted)
+    page.locator('#guess-btn').click()
+    expect(page.locator('#retry-guess-btn')).to_be_visible(timeout=10000)
+    page.reload()
+    page.unroute('**/api/game/guess')
+    with page.expect_request('**/api/game/guess') as request:
+        page.locator('#resume-btn').click()
+    assert request.value.post_data_json == sent[0] == sent[1]
+    _result(page)
+    page.locator('#next-round-btn').click()
+    _wait_round(page, 2)
+    expect(page.locator('#guess-btn')).to_be_disabled()
+    assert page.evaluate(read_marker) is None
+    _answer(page)
+    _result(page)
+
+
+def test_lost_last_result_after_new_tab_can_be_reopened(page, server):
+    page.goto(server)
+    page.locator('#player-name').fill('Лоцман')
+    page.locator('#start-btn').click()
+    for n in range(1, 5):
+        _wait_round(page, n)
+        _answer(page)
+        _result(page)
+        page.locator('#next-round-btn').click()
+
+    def commit_but_lose(route):
+        response = route.fetch()
+        assert response.status == 200 and response.json()['is_game_over']
+        route.abort()
+
+    page.route('**/api/game/guess', commit_but_lose)
+    _wait_round(page, 5)
+    _answer(page)
+    expect(page.locator('#retry-guess-btn')).to_be_visible(timeout=10000)
+    b = _stub_second_tab(page)
+    b.goto(server)
+    b.locator('#start-btn').click()
+    _wait_round(b)
+    page.reload()
+    expect(page.locator('#resume-btn')).to_have_text('Посмотреть результаты')
+    page.locator('#resume-btn').click()
+    expect(page.locator('#rounds-summary .round-item')).to_have_count(5)
+    assert page.evaluate("async () => (await import('/static/js/state.js')).state.finalResults.player_name") == 'Лоцман'
+    assert page.evaluate('window.__ymapsStats.panoramaPlayersCreated') == 0
+    b.close()
+
+
+def test_session_storage_disabled_can_resume_from_cookie(page, server):
+    page.add_init_script("""Object.defineProperty(window, 'sessionStorage', {
+        get() { throw new Error('Storage disabled'); }
+    })""")
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+    page.reload()
+    page.locator('#resume-btn').click()
+    _wait_round(page, 2)
+
+
+def test_daily_replacement_after_show_explains_unranked_game(page, server):
+    page.goto(server)
+    with page.expect_response('**/api/game/ready'):
+        page.locator('#daily-btn').click()
+    _wait_round(page)
+    with page.context.browser.new_context(viewport={'width': 375, 'height': 720}) as context:
+        other = context.new_page()
+        stub = Path(__file__).with_name('ymaps_stub.js').read_text()
+        other.route('**/api-maps.yandex.ru/**', lambda route: route.fulfill(
+            status=200, content_type='application/javascript', body=stub))
+        other.add_init_script('window.__ymapsEmptyLocateCount = 1')
+        other.goto(server)
+        other.locator('#player-name').fill('Вне зачёта')
+        other.locator('#daily-btn').click()
+        for n in range(1, 6):
+            _wait_round(other, n)
+            other.locator('#map-handle').click()
+            _answer(other)
+            _result(other)
+            expect(other.locator('#round-unranked')).to_be_visible()
+            expect(other.locator('#next-round-btn')).to_be_in_viewport()
+            other.locator('#next-round-btn').click()
+        expect(other.locator('#final-unranked')).to_be_visible()
+        expect(other.locator('#rounds-summary .round-item')).to_have_count(5)
+        other.locator('#home-btn').click()
+        expect(other.locator('#daily-hint')).to_contain_text('вне зачёта')
+        other.locator('#daily-btn').click()
+        expect(other.locator('#leaderboard-table')).to_have_attribute('aria-busy', 'false')
+        expect(other.locator('#leaderboard-table')).not_to_contain_text('Вне зачёта')
+
+
+def test_challenge_with_replacement_does_not_declare_a_winner(page, server):
+    from test_settings import _author_challenge_token
+    token = _author_challenge_token(server, difficulty='center')
+    page.add_init_script('window.__ymapsEmptyLocateCount = 1')
+    page.goto(server + '/?challenge=' + token)
+    expect(page.locator('#challenge-banner')).to_contain_text('Автор')
+    page.locator('#start-btn').click()
+    for n in range(1, 6):
+        _wait_round(page, n)
+        _answer(page)
+        _result(page)
+        page.locator('#next-round-btn').click()
+    expect(page.locator('#challenge-compare')).to_contain_text('победителя не определяем')
+    expect(page.locator('#challenge-compare')).to_contain_text('Автор')
+
+
+def test_daily_point_changes_between_validation_and_ready(page, server):
+    """Запоздалый /ready старой версии не оставляет игрока на ней."""
+    acknowledgments = []
+    locations = []
+    page.on('request', lambda req: locations.append(req) if req.url.endswith('/api/game/location') else None)
+
+    def change_during_first_paint(route):
+        body = route.request.post_data_json
+        if not acknowledgments:
+            # Имитируем смену версии в БД между открытием Player и /ready.
+            replaced = route.fetch(url=server + '/api/game/skip_location',
+                                   post_data=json.dumps({**body, 'reason': 'no_coverage'}))
+            assert replaced.status == 200 and replaced.json()['location_version'] == 1
+        response = route.fetch()
+        acknowledgments.append((body['location_version'], response.status))
+        route.fulfill(response=response)
+
+    page.route('**/api/game/ready', change_during_first_paint)
+    page.goto(server)
+    with page.expect_response(lambda r: r.url.endswith('/api/game/ready') and r.status == 200):
+        page.locator('#daily-btn').click()
+    _wait_round(page)
+    assert acknowledgments == [(0, 409), (1, 200)]
+    assert len(locations) == 1
+    assert page.evaluate('window.__ymapsStats.panoramaPlayersActive') == 1
+    with page.expect_request('**/api/game/guess') as guess:
+        _answer(page)
+    assert guess.value.post_data_json['location_version'] == 1
+    _result(page)
+
+
+def test_incomplete_validation_does_not_replace_daily_point(page, server):
+    skips = []
+    page.on('request', lambda req: skips.append(req) if req.url.endswith('/api/game/skip_location') else None)
+    page.route('**/api/game/validate_panorama', lambda route: route.fulfill(json={'valid': False}))
+    page.goto(server)
+    page.locator('#daily-btn').click()
+    expect(page.locator('#retry-panorama-btn')).to_be_visible(timeout=8000)
+    assert not skips
+    page.unroute('**/api/game/validate_panorama')
+    page.locator('#retry-panorama-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+    assert not skips
+
+
+def test_missing_ready_does_not_restart_the_provisional_timer_on_reload(page, server):
+    page.route('**/api/game/ready', lambda route: route.abort())
+    page.goto(server)
+    page.locator('label[for=timer-60]').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    deadline = "async () => (await import('/static/js/state.js')).state.roundDeadline"
+    first = page.evaluate(deadline)
+    assert first
+    page.reload()
+    page.locator('#resume-btn').click()
+    _wait_round(page)
+    assert page.evaluate(deadline) == first
+    page.unroute('**/api/game/ready')
+    _answer(page)
+    _result(page)
+    page.locator('#next-round-btn').click()
+    _wait_round(page, 2)
+    assert page.evaluate(deadline) > first
+
+
+def test_resume_chase_unlocks_audio_only_on_click(page, halloween_server):
+    from test_chase import _open_chase, _start_chase_round
+    from test_chase_sound import _with_audio
+    _with_audio(page)
+    _open_chase(page, halloween_server)
+    _start_chase_round(page)
+    page.reload()
+    expect(page.locator('#resume-btn')).to_be_visible()
+    assert page.evaluate('window.__audio.contexts') == 0
+    page.locator('#resume-btn').click()
+    _wait_round(page)
+    expect(page.locator('#chase-layer')).to_be_visible()
+    page.wait_for_function("() => window.__audio.started.some(s => s.name === 'gallop')")
+    assert page.evaluate('window.__audio.contexts') == 1
+
+
+def test_damaged_start_uses_cookie_recovery_instead_of_second_post(page, server):
+    starts = []
+
+    def broken(route):
+        response = route.fetch()
+        starts.append(response.json()['game_id'])
+        route.fulfill(response=response, body='{"game_id":')
+
+    page.route('**/api/game/start', broken)
+    page.goto(server)
+    page.locator('#start-btn').click()
+    expect(page.locator('#resume-btn')).to_be_visible()
+    page.locator('#resume-btn').click()
+    _wait_round(page)
+    current = page.evaluate("async () => (await import('/static/js/state.js')).state.game.id")
+    assert starts == [current]
+
+
+def test_old_worker_can_serve_new_templates_until_restart(page, server):
+    """Шаблон обновляется на диске раньше, чем рестартует Gunicorn."""
+    def previous_index(route):
+        response = route.fetch()
+        route.fulfill(response=response, body=response.text().replace(
+            'data-resume-url="/api/game/resume"', 'data-resume-url=""'))
+
+    def previous_api(route):
+        response = route.fetch()
+        data = response.json()
+        if route.request.url.endswith('/start'):
+            for key in ('game_token', 'game_over', 'player_name', 'total_score'):
+                data.pop(key)
+        else:
+            data.pop('game_id')
+        route.fulfill(response=response, json=data)
+
+    page.route(server + '/', previous_index)
+    page.route('**/api/game/start', previous_api)
+    page.route('**/api/game/results', previous_api)
+    page.goto(server)
+    page.locator('#start-btn').click()
+    for n in range(1, 6):
+        _wait_round(page, n)
+        _answer(page)
+        _result(page)
+        page.locator('#next-round-btn').click()
+    expect(page.locator('#rounds-summary .round-item')).to_have_count(5)
+
+
+def test_invalid_sdk_response_does_not_turn_into_no_coverage(page, server):
+    skips = []
+    page.on('request', lambda req: skips.append(req) if req.url.endswith('/api/game/skip_location') else None)
+    page.goto(server)
+    page.evaluate("""() => {
+        const locate = ymaps.panorama.locate;
+        const damaged = [null, [{getPosition: () => [NaN, null]}]];
+        ymaps.panorama.locate = point => damaged.length
+            ? Promise.resolve(damaged.shift()) : locate(point);
+    }""")
+    page.locator('#daily-btn').click()
+    expect(page.locator('#retry-panorama-btn')).to_be_visible(timeout=8000)
+    page.locator('#retry-panorama-btn').click()
+    _wait_round(page)
+    assert not skips
+
+
+def test_incomplete_or_wrong_summary_keeps_final_round_retryable(page, server):
+    results = []
+
+    def broken(route):
+        response = route.fetch()
+        data = response.json()
+        results.append(data['game_id'])
+        if len(results) == 1:
+            data['game_id'] += 1
+        else:
+            del data['rounds'][3]['score']
+        route.fulfill(response=response, json=data)
+
+    page.route('**/api/game/results', broken)
+    page.goto(server)
+    page.locator('#start-btn').click()
+    for n in range(1, 6):
+        _wait_round(page, n)
+        _answer(page)
+        _result(page)
+        page.locator('#next-round-btn').click()
+    expect(page.locator('#toast')).to_contain_text('неполный ответ')
+    assert len(results) == 2
+    _result(page)
+    expect(page.locator('#next-round-btn')).to_be_enabled()
+    page.unroute('**/api/game/results')
+    page.locator('#next-round-btn').click()
+    expect(page.locator('#rounds-summary .round-item')).to_have_count(5)
+
+
+def test_online_resends_pending_guess_once_and_ignores_late_reply_after_back(page, server):
+    page.add_init_script("""const realFetch = window.fetch;
+        window.guessAttempts = 0;
+        window.fetch = async (url, opts) => {
+            if (!url.endsWith('/api/game/guess')) return realFetch(url, opts);
+            if (++window.guessAttempts <= 2) throw new Error('offline');
+            const response = await realFetch(url, opts);
+            await new Promise(resolve => { window.releaseGuess = resolve; });
+            return response;
+        };""")
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    expect(page.locator('#retry-guess-btn')).to_be_visible(timeout=8000)
+    page.evaluate("""() => {
+        window.dispatchEvent(new Event('online'));
+        window.dispatchEvent(new Event('online'));
+    }""")
+    page.wait_for_function("() => typeof window.releaseGuess === 'function'")
+    expect(page.locator('#retry-guess-btn')).to_be_disabled()
+    assert page.evaluate('window.guessAttempts') == 3
+    page.locator('#guess-back-btn').click()
+    expect(page.locator('#resume-hint')).to_contain_text('раунд 2')
+    page.evaluate('window.releaseGuess()')
+    page.locator('#resume-btn').click()
+    _wait_round(page, 2)
+    expect(page.locator('#result-screen')).not_to_have_class(re.compile('active'))

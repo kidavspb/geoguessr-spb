@@ -36,6 +36,8 @@ export const state = {
     roundTimerInterval: null,
     roundDeadline: null,   // момент окончания времени раунда (ms)
     guessSubmitting: false,// защита от двойной отправки (клик + таймер)
+    pendingGuess: null,    // зафиксированный ответ до подтверждения сервера
+    guessRetryTimer: null,
     gameStarting: false,   // защита от двойного POST /start
     finalLoading: false,   // один запрос финальной сводки за раз
     roundLoading: false,   // защита от параллельной загрузки раунда
@@ -60,6 +62,8 @@ export const state = {
 
     // Параметры текущей игры — из ответа /start.
     game: {
+        id: null,
+        token: null,       // подписанный доступ этой вкладки к одной партии
         totalRounds: 5,
         totalScore: 0,
         difficulty: 'medium',
@@ -67,6 +71,7 @@ export const state = {
         timeLimit: 0,
         noMove: false,
         daily: false,
+        dailyUnranked: false,
         chase: false,         // хэллоуинская погоня: оформление таймера
     },
 

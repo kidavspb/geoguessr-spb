@@ -275,3 +275,28 @@ def test_pool_failure_game_migration_preserves_points(tmp_path, partial_ddl):
         assert connection.execute('SELECT version_num FROM alembic_version').fetchone() == (
             HEAD_REVISION,
         )
+
+
+@pytest.mark.parametrize('partial_ddl', [False, True])
+def test_daily_ranking_migration_preserves_existing_games(tmp_path, partial_ddl):
+    database_path = tmp_path / 'daily.db'
+    _upgrade(database_path, 'eea6d96ce6f6')
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("""INSERT INTO game_sessions
+            (id, player_name, total_score, rounds_played, daily_date)
+            VALUES (1, 'Legacy', 12345, 5, '2026-10-25')""")
+        if partial_ddl:
+            connection.execute('ALTER TABLE game_sessions ADD COLUMN '
+                               'daily_unranked BOOLEAN NOT NULL DEFAULT 0')
+            connection.execute("INSERT INTO game_sessions (id, daily_unranked) VALUES (2, 1)")
+    _upgrade(database_path, 'head')
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute("""SELECT total_score, rounds_played, daily_date, daily_unranked
+            FROM game_sessions WHERE id=1""").fetchone() == (12345, 5, '2026-10-25', 0)
+        if partial_ddl:
+            assert connection.execute('SELECT daily_unranked FROM game_sessions '
+                                      'WHERE id=2').fetchone() == (1,)
+        connection.execute("INSERT INTO game_sessions (id, player_name) VALUES (3, 'Old worker')")
+        assert connection.execute('SELECT daily_unranked FROM game_sessions '
+                                  'WHERE id=3').fetchone() == (0,)
+        assert connection.execute('PRAGMA foreign_key_check').fetchall() == []
