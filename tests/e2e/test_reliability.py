@@ -13,10 +13,17 @@ def _wait_round(page, number=1):
     expect(page.locator('#photo-overlay')).to_be_hidden(timeout=10000)
     # На прогретом раунде оверлей не успевает появиться, а Player добавлен
     # в DOM до первого кадра. Только после кадра включаются ввод и таймер.
-    page.wait_for_function("""async number => {
-        const { state } = await import('/static/js/state.js');
-        return state.currentLocation?.round === number && state.roundInteractive;
-    }""", arg=number, timeout=10000)
+    # wait_for_function проверяет истинность результата синхронно. Если
+    # импортировать модуль внутри условия, Promise пройдёт с первой попытки.
+    state = page.evaluate_handle("async () => (await import('/static/js/state.js')).state")
+    try:
+        page.wait_for_function("""({state, number}) =>
+            state.currentLocation?.round === number &&
+            state.roundInteractive && !state.roundLoading &&
+            (!state.game.timeLimit || Number.isFinite(state.roundDeadline))
+        """, arg={'state': state, 'number': number}, timeout=10000)
+    finally:
+        state.dispose()
 
 
 def _answer(page):
