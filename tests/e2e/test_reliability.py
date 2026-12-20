@@ -540,3 +540,189 @@ def test_online_resends_pending_guess_once_and_ignores_late_reply_after_back(pag
     page.locator('#resume-btn').click()
     _wait_round(page, 2)
     expect(page.locator('#result-screen')).not_to_have_class(re.compile('active'))
+
+
+def test_resume_priority_uses_active_settings_and_preserves_saved_round(page, server):
+    from test_settings import _expect_settings
+
+    page.goto(server)
+    page.locator('#district-picker-btn').click()
+    page.locator('#district-list').select_option('nevsky')
+    page.locator('#district-confirm-btn').click()
+    page.locator('label[for=timer-180]').click()
+    page.get_by_role('switch').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+    score = page.locator('#result-score').inner_text()
+    page.reload()
+
+    resume = page.get_by_role('button', name='Продолжить', exact=True)
+    expect(resume).to_have_accessible_description('Раунд 2 из 5')
+    expect(resume.locator('.resume-progress > span')).to_have_count(5)
+    expect(resume.locator('.current:nth-child(2)')).to_have_count(1)
+    _expect_settings(page, 'Невский район', '180', can_move=False)
+    actions = page.locator('#resume-game')
+    prefer_new = re.compile('prefer-new')
+    page.locator('#player-name').fill('Новый игрок')
+    expect(actions).not_to_have_class(prefer_new)
+
+    for district, action, changed in [('primorsky', 'cancel', False),
+                                      ('primorsky', 'confirm', True),
+                                      ('nevsky', 'confirm', False)]:
+        page.locator('#district-picker-btn').click()
+        page.locator('#district-list').select_option(district)
+        page.locator(f'#district-{action}-btn').click()
+        assert ('prefer-new' in actions.get_attribute('class')) == changed
+
+    page.locator('label[for=timer-60]').click()
+    expect(actions).to_have_class(prefer_new)
+    page.get_by_role('switch').click()
+    page.locator('label[for=timer-180]').click()
+    expect(actions).to_have_class(prefer_new)
+    page.get_by_role('switch').click()
+    expect(actions).not_to_have_class(prefer_new)
+
+    page.get_by_role('button', name='Центр', exact=True).click()
+    expect(actions).to_have_class(prefer_new)
+    page.locator('label[for=timer-unlimited]').click()
+    page.get_by_role('switch').click()
+    page.locator('#start-btn').click()
+    expect(page.locator('#resume-settings')).to_have_text('Невский район · 3 мин · Без перемещения')
+    assert re.sub(r'\D', '', page.locator('#resume-score').inner_text()) == score
+    page.locator('#cancel-new-game').click()
+    _expect_settings(page, 'Центр', '0', can_move=True)
+    expect(actions).to_have_class(prefer_new)
+    resume.click()
+    _wait_round(page, 2)
+    expect(page.locator('#total-score')).to_have_text(score)
+    expect(page.locator('#timer-chip')).to_be_visible()
+    expect(page.locator('#pano-home')).to_be_hidden()
+    assert page.evaluate("async () => (await import('/static/js/state.js')).state.game.districtId") == 'nevsky'
+
+
+def test_new_game_confirmation_enter_cancel_and_single_start(page, server):
+    page.goto(server)
+    start = page.locator('#start-btn')
+    expect(start).to_have_text('Начать игру')
+    page.locator('#player-name').press('Enter')
+    _wait_round(page)
+    page.reload()
+    expect(start).to_have_text('Новая игра')
+    starts = []
+    page.on('request', lambda r: starts.append(r.post_data_json) if r.url.endswith('/game/start') else None)
+    dialog = page.get_by_role('dialog', name='Начать новую игру?')
+    page.locator('#player-name').press('Enter')
+    expect(page.locator('#cancel-new-game')).to_be_focused()
+    expect(dialog).to_contain_text('Раунд 1 из 5')
+    expect(dialog).to_contain_text('0 очков')
+    expect(dialog).to_contain_text('Средняя · Без лимита · С перемещением')
+    page.keyboard.press('Escape')
+    expect(dialog).to_be_hidden()
+    expect(page.locator('#player-name')).to_be_focused()
+    start.click()
+    page.mouse.click(5, 5)
+    expect(dialog).to_be_hidden()
+    expect(start).to_be_focused()
+    assert not starts
+
+    page.locator('label[for=timer-60]').click()
+    page.get_by_role('switch').click()
+    start.click()
+    page.locator('#confirm-new-game').evaluate('button => { button.click(); button.click(); }')
+    _wait_round(page)
+    assert len(starts) == 1
+    assert starts[0]['time_limit'] == 60 and starts[0]['no_move']
+    page.reload()
+    expect(page.locator('#resume-btn')).to_be_visible()
+    expect(page.get_by_role('radio', name='1 мин')).to_be_checked()
+    expect(page.get_by_role('switch')).not_to_be_checked()
+
+
+def test_failed_replacement_preserves_tab_even_if_server_changed_cookie(page, server):
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    page.locator('#map').click(position={'x': 100, 'y': 100})
+    saved = page.evaluate("sessionStorage.getItem('spb-game')")
+    page.reload()
+    expect(page.locator('#resume-btn')).to_be_visible()
+
+    def incomplete(route):
+        response = route.fetch()
+        route.fulfill(response=response, body='{}')
+
+    page.route('**/api/game/start', incomplete)
+    page.locator('#start-btn').click()
+    page.locator('#confirm-new-game').click()
+    expect(page.locator('#resume-btn')).to_be_enabled()
+    assert page.evaluate("sessionStorage.getItem('spb-game')") == saved
+    page.reload()
+    page.locator('#resume-btn').click()
+    _wait_round(page)
+    expect(page.locator('#guess-btn')).to_be_enabled()
+    assert page.evaluate("JSON.parse(sessionStorage.getItem('spb-game')).id") == json.loads(saved)['id']
+
+
+def test_stale_resume_offer_disappears_on_rejection(page, server):
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    page.reload()
+    resume = page.locator('#resume-btn')
+    expect(resume).to_be_visible()
+    page.route('**/api/game/resume', lambda route: route.fulfill(status=409, json={'reason': 'game_unavailable'}))
+    resume.click()
+    expect(resume).to_be_hidden()
+    expect(page.locator('#start-btn')).to_have_text('Начать игру')
+    assert page.evaluate("sessionStorage.getItem('spb-game')") is None
+
+
+def test_start_group_keeps_size_and_waits_for_slider_release(page, server):
+    page.emulate_media(reduced_motion='reduce')
+    page.goto(server)
+    page.evaluate('document.fonts.ready')
+    start = page.locator('#start-btn')
+    resume = page.locator('#resume-btn')
+    widths = (320, 375, 390, 430, 768, 1440)
+
+    def resize(width):
+        page.set_viewport_size({'width': width, 'height': 844})
+        page.wait_for_function('width => innerWidth === width', arg=width)
+
+    original = {}
+    for width in widths:
+        resize(width)
+        original[width] = start.bounding_box()
+    start.click()
+    _wait_round(page)
+    page.reload()
+    expect(resume).to_be_visible()
+    page.evaluate('document.fonts.ready')
+    for width in widths:
+        resize(width)
+        left, right = resume.bounding_box(), start.bounding_box()
+        single = original[width]
+        assert left['height'] == right['height'] == single['height']
+        assert left['y'] == right['y'] == single['y']
+        assert left['x'] == single['x']
+        assert right['x'] - left['x'] - left['width'] == 4
+        assert left['width'] == pytest.approx((single['width'] - 4) * 0.56, abs=0.02)
+        assert left['width'] + 4 + right['width'] == pytest.approx(single['width'], abs=0.02)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    slider = page.get_by_role('slider')
+    box = slider.bounding_box()
+    y = box['y'] + box['height'] / 2
+    page.mouse.move(box['x'] + box['width'] / 2, y)
+    page.mouse.down()
+    page.mouse.move(box['x'] + 10, y)
+    expect(slider).to_have_value('0')
+    actions = page.locator('#resume-game')
+    expect(actions).not_to_have_class(re.compile('prefer-new'))
+    page.mouse.up()
+    expect(actions).to_have_class(re.compile('prefer-new'))
+    assert (resume.bounding_box(), start.bounding_box()) == (left, right)
+    slider.press('ArrowRight')
+    expect(actions).not_to_have_class(re.compile('prefer-new'))
