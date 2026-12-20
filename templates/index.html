@@ -85,13 +85,6 @@
                     не вышло, — иначе раунд без очков.</p>
                 {% endif %}
 
-                <div id="resume-game" class="resume-game hidden"
-                     data-resume-url="{{ resume_url }}"
-                     data-previous="{{ '1' if session.get('game_id') else '' }}">
-                    <button id="resume-btn" class="btn btn-secondary"
-                            aria-describedby="resume-hint">Продолжить игру</button>
-                    <small id="resume-hint"></small>
-                </div>
                 <div class="input-group">
                     <label for="player-name">Твоё имя</label>
                     <input type="text" id="player-name" placeholder="Аноним" maxlength="50" autocomplete="nickname">
@@ -174,7 +167,26 @@
                     </label>
                 </div>
 
-                <button id="start-btn" class="btn btn-primary">Начать игру</button>
+                <div id="resume-game" class="start-actions"
+                     data-resume-url="{{ resume_url }}"
+                     {% if resume_url and session.get('game_id') %}aria-busy="true"{% endif %}>
+                    <button type="button" id="resume-btn" class="btn hidden">
+                        <svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true">
+                            <path d="M4 3.9a1.8 1.8 0 0 1 2.73-1.54l10.1 6.1a1.8 1.8 0 0 1 0 3.08l-10.1 6.1A1.8 1.8 0 0 1 4 16.1Z"/>
+                        </svg>
+                        <span>
+                            <span id="resume-label">Продолжить</span>
+                            <span class="resume-progress" aria-hidden="true"></span>
+                        </span>
+                    </button>
+                    <button type="button" id="start-btn" class="btn btn-primary">
+                        <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor"
+                             stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                            <path d="M10 3v14M3 10h14"/>
+                        </svg>
+                        <span id="start-label">Начать игру</span>
+                    </button>
+                </div>
                 <button id="daily-btn" class="btn btn-secondary">🗓 Вызов дня</button>
                 <small class="daily-hint hidden" id="daily-hint"></small>
                 <button id="show-leaderboard-btn" class="btn btn-secondary">Таблица лидеров</button>
@@ -185,6 +197,24 @@
             </div>
         </main>
     </div>
+
+    <dialog id="new-game-dialog" aria-labelledby="new-game-title"
+            aria-describedby="new-game-intro saved-game-summary new-game-warning">
+        <div class="recovery-card">
+            <h2 id="new-game-title">Начать новую игру?</h2>
+            <p id="new-game-intro">У тебя осталась незавершённая игра.</p>
+            <p id="saved-game-summary">
+                <strong id="resume-round"></strong>
+                <strong id="resume-score"></strong>
+                <span id="resume-settings"></span>
+            </p>
+            <p id="new-game-warning">При начале новой игры текущий прогресс будет потерян.</p>
+            <div class="new-game-actions">
+                <button type="button" class="btn btn-secondary" id="cancel-new-game" autofocus>Отмена</button>
+                <button type="button" class="btn btn-primary" id="confirm-new-game">Начать новую игру</button>
+            </div>
+        </div>
+    </dialog>
 
     <!-- Отдельный экран выбора административного района. Геометрия приходит
          из локального canonical GeoJSON; список остаётся доступным fallback. -->
@@ -261,7 +291,7 @@
             </div>
 
             <div class="guess-recovery hidden" id="guess-recovery">
-                <div class="guess-recovery-card">
+                <div class="recovery-card">
                     <p role="status" id="guess-error"></p>
                     <button id="retry-guess-btn" class="btn btn-primary">Повторить отправку</button>
                     <button id="guess-back-btn" class="btn btn-secondary">К настройкам</button>

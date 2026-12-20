@@ -6,8 +6,8 @@ import { state } from './state.js';
 import { plural, escapeHtml, getScoreClass, showScreen, showToast, reachGoal, randomPlayerName } from './utils.js';
 import { api } from './api.js';
 import {
-    offerResume, hideResumeButton, resumeOffer, restoreInput, rememberGame, forgetGame,
-    savedDeadline, rememberDeadline
+    offerResume, hideResumeButton, resumeOffer, isGameUnavailable, preserveOfferedGame,
+    restoreInput, rememberGame, forgetGame, savedDeadline, rememberDeadline
 } from './resume.js';
 import {
     loadPanorama, prefetchNextRound, discardPreloaded, returnToPanoStart,
@@ -31,6 +31,8 @@ import {
 const { settings, game } = state;
 const TERRITORIES = ['center', 'medium', 'hard'];
 const TERRITORY_NAMES = ['Центр', 'Средняя', 'Весь город'];
+const startActions = document.getElementById('resume-game');
+const newGameDialog = document.getElementById('new-game-dialog');
 let districtActionIconLoadId = 0;
 let dailyInfoLoadId = 0;
 
@@ -58,7 +60,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initEventListeners();
     initToggles();
     initChallengeFromUrl();
-    offerResume();
+    initStartActions({ restoreSettings: true });
     initDailyButton();
     checkYandexMapsAPI();
 });
@@ -83,9 +85,13 @@ function initPlayerName() {
  */
 function initEventListeners() {
     // Стартовый экран
-    document.getElementById('start-btn').addEventListener('click', () => startGame({ chase: chaseModeOn() }));
-    document.getElementById('resume-btn').addEventListener('click', () => startGame({ resume: true }));
-    document.getElementById('daily-btn').addEventListener('click', () => startGame({ daily: true }));
+    document.getElementById('start-btn').addEventListener('click', () => requestStart({ chase: chaseModeOn() }));
+    document.getElementById('resume-btn').addEventListener('click', () => requestStart({ resume: true }));
+    document.getElementById('daily-btn').addEventListener('click', () => requestStart({ daily: true }));
+    document.getElementById('cancel-new-game').addEventListener('click', () => newGameDialog.close());
+    newGameDialog.addEventListener('click', event => {
+        if (event.target === newGameDialog) newGameDialog.close();
+    });
     // Хэллоуинская погоня: всадник за логотипом есть только в сезон (см. halloween.py)
     let timeBeforeChase = 0;
     initHalloween({
@@ -101,6 +107,7 @@ function initEventListeners() {
             // Скрытый пункт не должен выбираться и стрелками с клавиатуры.
             document.getElementById('timer-unlimited').disabled = on;
             syncTimeControl();
+            syncStartPriority();
         }
     });
     document.getElementById('show-leaderboard-btn').addEventListener('click', () => openLeaderboard());
@@ -174,9 +181,48 @@ function initEventListeners() {
     });
 
     // Enter для начала игры
-    document.getElementById('player-name').addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') startGame({ chase: chaseModeOn() });
+    document.getElementById('player-name').addEventListener('keydown', event => {
+        if (event.key === 'Enter' && !event.isComposing && !event.repeat) {
+            event.preventDefault();
+            document.getElementById('start-btn').click();
+        }
     });
+}
+
+function gameSettings(data) {
+    return {
+        difficulty: data.difficulty,
+        districtId: data.difficulty === 'district' ? data.district_id : null,
+        timeLimit: data.time_limit || 0,
+        noMove: !!data.no_move
+    };
+}
+
+function sameSettings(rules) {
+    return settings.difficulty === rules.difficulty && settings.districtId === rules.districtId &&
+        settings.timeLimit === rules.timeLimit && settings.noMove === rules.noMove;
+}
+
+async function initStartActions({ restoreSettings = false, checkCookie = false } = {}) {
+    const initial = { ...settings };
+    const data = await offerResume(checkCookie);
+    if (!data || data.game_over || state.challengeToken) return;
+
+    // Пока шёл запрос, игрок мог уже выбрать настройки новой партии.
+    if (restoreSettings && sameSettings(initial) && !chaseModeOn()) {
+        const rules = gameSettings(data);
+        setTerritoryState(rules.difficulty, rules.districtId, data.district_name);
+        settings.timeLimit = rules.timeLimit;
+        settings.noMove = rules.noMove;
+        syncSettingsControls();
+    }
+    syncStartPriority();
+}
+
+function syncStartPriority() {
+    const data = resumeOffer()?.data;
+    if (!data || data.game_over) return;
+    startActions.classList.toggle('prefer-new', !sameSettings(gameSettings(data)));
 }
 
 /** Настройки стартового экрана используют нативные controls, а
@@ -198,11 +244,13 @@ function initTerritoryControl() {
         setTerritoryState(TERRITORIES[index]);
         syncTerritoryControl();
     });
+    territoryRange.addEventListener('change', syncStartPriority);
 
     labels.forEach(label => {
         label.addEventListener('click', () => {
             territoryRange.value = label.dataset.territoryIndex;
             territoryRange.dispatchEvent(new Event('input', { bubbles: true }));
+            syncStartPriority();
         });
     });
 
@@ -210,6 +258,7 @@ function initTerritoryControl() {
         onConfirm: district => {
             setTerritoryState('district', district.id, district.name);
             syncTerritoryControl();
+            syncStartPriority();
         }
     });
     document.getElementById('district-picker-btn').addEventListener('click', () => {
@@ -224,6 +273,7 @@ function initTimeControl() {
             if (!input.checked) return;
             settings.timeLimit = Number.parseInt(input.value, 10) || 0;
             syncTimeControl();
+            syncStartPriority();
         });
     });
 }
@@ -232,6 +282,7 @@ function initMovementControl() {
     document.getElementById('movement-toggle').addEventListener('change', event => {
         settings.noMove = !event.target.checked;
         syncMovementControl();
+        syncStartPriority();
     });
 }
 
@@ -418,7 +469,7 @@ function leaveChallengeMode(message = null) {
     }
     document.getElementById('horseman-peek')?.classList.remove('hidden');
     window.history.replaceState(null, '', window.location.pathname);
-    if (message) offerResume();
+    if (message) initStartActions({ restoreSettings: true });
 }
 
 /**
@@ -442,10 +493,9 @@ function checkYandexMapsAPI() {
 function showMapsWarning(text) {
     let warning = document.querySelector('.api-warning');
     if (!warning) {
-        const startBtn = document.getElementById('start-btn');
         warning = document.createElement('div');
         warning.className = 'api-warning';
-        startBtn.parentElement.insertBefore(warning, startBtn);
+        startActions.before(warning);
     }
     warning.textContent = text;
 }
@@ -480,8 +530,24 @@ async function createGame(opts) {
     });
 }
 
+function requestStart(opts) {
+    if (state.gameStarting || startActions.hasAttribute('aria-busy') || newGameDialog.open) return;
+    const offer = resumeOffer();
+    if (opts.resume || !offer || offer.data?.game_over || (opts.daily && offer.data?.daily)) {
+        startGame(opts);
+        return;
+    }
+    document.getElementById('confirm-new-game').onclick = () => {
+        if (!newGameDialog.open) return;
+        newGameDialog.close();
+        preserveOfferedGame();
+        startGame(opts);
+    };
+    newGameDialog.showModal();
+}
+
 /** Начало новой игры или возврат в партию этой вкладки. */
-async function startGame(opts = {}) {
+async function startGame(opts) {
     if (state.gameStarting) return;
     const offer = opts.resume ? resumeOffer() : null;
     if (opts.resume && !offer) return;
@@ -497,7 +563,7 @@ async function startGame(opts = {}) {
         if (!response) return;
         const { ok, status, data } = response;
         if (offer && (!ok || !data.available)) {
-            if (ok || status === 409) forgetGame();
+            if (isGameUnavailable(response)) forgetGame();
             showToast(data?.error || 'Эту игру больше нельзя продолжить');
             return;
         }
@@ -521,7 +587,7 @@ async function startGame(opts = {}) {
             alert('Ошибка: ' + (data ? data.error : status));
             // POST /start повторять опасно. Если cookie уже установилась,
             // можно подобрать созданную партию без второго старта.
-            if (response.networkError) offerResume(true);
+            if (response.networkError && !resumeOffer()) initStartActions({ checkCookie: true });
             return;
         }
         state.finalResults = null;
@@ -533,10 +599,7 @@ async function startGame(opts = {}) {
             token: data.game_token,
             totalRounds: data.total_rounds,
             totalScore: data.total_score || 0, // >0 при возврате в недоигранный вызов дня
-            difficulty: data.difficulty,
-            districtId: data.district_id || null,
-            timeLimit: data.time_limit || 0,
-            noMove: !!data.no_move,
+            ...gameSettings(data),
             daily: !!data.daily,
             dailyUnranked: !!data.daily_unranked,
             // Погоня рисует отсчёт таймера: без лимита ей нечего показывать.
@@ -787,7 +850,7 @@ function returnToSettings() {
     destroyFinalMap();
     syncSettingsControls();
     showScreen('start-screen');
-    offerResume();
+    initStartActions();
     document.getElementById('district-picker-btn').focus();
 }
 

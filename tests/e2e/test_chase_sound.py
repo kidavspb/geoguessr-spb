@@ -169,7 +169,7 @@ def test_sound_button_mutes_and_is_remembered(page, halloween_server):
     # Выбор помнит устройство: после перезагрузки волна молчит и ничего не качает.
     requested.clear()
     _open_chase(page, halloween_server)
-    _start_chase_round(page)
+    _start_chase_round(page, replace=True)
     expect(button).to_have_attribute('aria-pressed', 'false')
     page.wait_for_timeout(800)
     assert page.evaluate('window.__audio.contexts') == 0
@@ -187,10 +187,10 @@ def _overlap(a, b):
 
 def test_sound_button_covers_neither_home_button_nor_whisper(page, halloween_server):
     _with_audio(page)
-    for width in (1280, 390):
+    for index, width in enumerate((1280, 390)):
         page.set_viewport_size({'width': width, 'height': 800})
         _open_chase(page, halloween_server)
-        _start_chase_round(page)
+        _start_chase_round(page, replace=index > 0)
         expect(page.locator('#chase-whisper')).to_have_class(re.compile('show'))
         sound = page.locator('#chase-sound-btn').bounding_box()
         for other in ('#pano-home', '#chase-whisper', '.hud-top'):

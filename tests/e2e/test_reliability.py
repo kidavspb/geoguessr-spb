@@ -154,6 +154,7 @@ def test_two_tabs_and_reload_keep_first_game_and_score(page, server):
     other.goto(server)
     other.locator('#player-name').fill('Вторая вкладка')
     other.locator('#start-btn').click()
+    other.locator('#confirm-new-game').click()
     _wait_round(other)
 
     page.reload()
@@ -534,7 +535,7 @@ def test_online_resends_pending_guess_once_and_ignores_late_reply_after_back(pag
     expect(page.locator('#retry-guess-btn')).to_be_disabled()
     assert page.evaluate('window.guessAttempts') == 3
     page.locator('#guess-back-btn').click()
-    expect(page.locator('#resume-hint')).to_contain_text('раунд 2')
+    expect(page.locator('#resume-btn')).to_have_accessible_description('Раунд 2 из 5')
     page.evaluate('window.releaseGuess()')
     page.locator('#resume-btn').click()
     _wait_round(page, 2)

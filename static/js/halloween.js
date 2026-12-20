@@ -119,7 +119,9 @@ function setChaseMode(on) {
     document.getElementById('horseman-peek').setAttribute('aria-label', on
         ? 'Медный всадник. Вернуться к обычной игре'
         : 'Медный всадник. Включить «Ночь Медного всадника»');
-    document.getElementById('start-btn').textContent = on ? 'Бежать' : 'Начать игру';
+    if (document.getElementById('start-btn').classList.contains('btn-primary')) {
+        document.getElementById('start-label').textContent = on ? 'Бежать' : 'Начать игру';
+    }
     // Вызов дня без таймера: в погоне он виден, но недоступен.
     document.getElementById('daily-btn').disabled = on;
 }

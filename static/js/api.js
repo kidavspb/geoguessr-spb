@@ -93,14 +93,16 @@ function validLocation(data) {
 }
 
 function validGame(data) {
-    return Number.isInteger(data.game_id) && Number.isInteger(data.total_rounds) &&
+    return Number.isInteger(data.game_id) && Number.isSafeInteger(data.total_rounds) && data.total_rounds > 0 &&
         (!RESUME_URL || (typeof data.game_token === 'string' && data.game_token.length > 0 &&
             typeof data.player_name === 'string' && Number.isInteger(data.total_score) &&
             typeof data.daily === 'boolean' && typeof data.daily_unranked === 'boolean' &&
             typeof data.no_move === 'boolean' && typeof data.game_over === 'boolean')) &&
-        typeof data.difficulty === 'string' &&
+        ['center', 'medium', 'hard', 'district'].includes(data.difficulty) &&
+        (data.difficulty !== 'district' || (typeof data.district_id === 'string' && data.district_id)) &&
         (data.time_limit === null || Number.isInteger(data.time_limit)) &&
-        (!data.location || validLocation(data.location));
+        (!data.location || (validLocation(data.location) &&
+            data.location.round > 0 && data.location.round <= data.total_rounds));
 }
 
 function validResult(round) {

@@ -41,8 +41,10 @@ def _open_chase(page, server):
     expect(page.locator('#chase-title')).to_be_visible()
 
 
-def _start_chase_round(page):
+def _start_chase_round(page, *, replace=False):
     page.locator('#start-btn').click()
+    if replace:
+        page.locator('#confirm-new-game').click()
     expect(page.locator('#panorama-player .stub-pano')).to_be_visible(timeout=10000)
     expect(page.locator('#photo-overlay')).to_be_hidden(timeout=10000)
 
