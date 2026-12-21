@@ -679,38 +679,28 @@ def test_stale_resume_offer_disappears_on_rejection(page, server):
     assert page.evaluate("sessionStorage.getItem('spb-game')") is None
 
 
-def test_start_group_keeps_size_and_waits_for_slider_release(page, server):
+@pytest.mark.parametrize('width', [320, 375, 390, 430, 768, 1440])
+def test_start_group_keeps_size_and_waits_for_slider_release(page, server, width):
+    page.set_viewport_size({'width': width, 'height': 844})
     page.emulate_media(reduced_motion='reduce')
     page.goto(server)
     page.evaluate('document.fonts.ready')
     start = page.locator('#start-btn')
     resume = page.locator('#resume-btn')
-    widths = (320, 375, 390, 430, 768, 1440)
-
-    def resize(width):
-        page.set_viewport_size({'width': width, 'height': 844})
-        page.wait_for_function('width => innerWidth === width', arg=width)
-
-    original = {}
-    for width in widths:
-        resize(width)
-        original[width] = start.bounding_box()
+    single = start.bounding_box()
     start.click()
     _wait_round(page)
     page.reload()
     expect(resume).to_be_visible()
     page.evaluate('document.fonts.ready')
-    for width in widths:
-        resize(width)
-        left, right = resume.bounding_box(), start.bounding_box()
-        single = original[width]
-        assert left['height'] == right['height'] == single['height']
-        assert left['y'] == right['y'] == single['y']
-        assert left['x'] == single['x']
-        assert right['x'] - left['x'] - left['width'] == 4
-        assert left['width'] == pytest.approx((single['width'] - 4) * 0.56, abs=0.02)
-        assert left['width'] + 4 + right['width'] == pytest.approx(single['width'], abs=0.02)
-        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    left, right = resume.bounding_box(), start.bounding_box()
+    assert left['height'] == right['height'] == single['height']
+    assert left['y'] == right['y'] == single['y']
+    assert left['x'] == single['x']
+    assert right['x'] - left['x'] - left['width'] == 4
+    assert left['width'] == pytest.approx((single['width'] - 4) * 0.56, abs=0.02)
+    assert left['width'] + 4 + right['width'] == pytest.approx(single['width'], abs=0.02)
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
     slider = page.get_by_role('slider')
     box = slider.bounding_box()
