@@ -85,10 +85,11 @@ function initPlayerName() {
  */
 function initEventListeners() {
     // Стартовый экран
-    document.getElementById('start-btn').addEventListener('click', () => requestStart({ chase: chaseModeOn() }));
-    document.getElementById('resume-btn').addEventListener('click', () => requestStart({ resume: true }));
-    document.getElementById('daily-btn').addEventListener('click', () => requestStart({ daily: true }));
+    document.getElementById('start-btn').addEventListener('click', event => requestStart(event, { chase: chaseModeOn() }));
+    document.getElementById('resume-btn').addEventListener('click', event => requestStart(event, { resume: true }));
+    document.getElementById('daily-btn').addEventListener('click', event => requestStart(event, { daily: true }));
     document.getElementById('cancel-new-game').addEventListener('click', () => newGameDialog.close());
+    newGameDialog.addEventListener('keydown', () => newGameDialog.classList.remove('pointer-opened'));
     newGameDialog.addEventListener('click', event => {
         if (event.target === newGameDialog) newGameDialog.close();
     });
@@ -530,7 +531,7 @@ async function createGame(opts) {
     });
 }
 
-function requestStart(opts) {
+function requestStart(event, opts) {
     if (state.gameStarting || startActions.hasAttribute('aria-busy') || newGameDialog.open) return;
     const offer = resumeOffer();
     if (opts.resume || !offer || offer.data?.game_over || (opts.daily && offer.data?.daily)) {
@@ -543,6 +544,8 @@ function requestStart(opts) {
         preserveOfferedGame();
         startGame(opts);
     };
+    // WebKit применяет :focus-visible к autofocus даже после клика или касания.
+    newGameDialog.classList.toggle('pointer-opened', event.detail > 0);
     newGameDialog.showModal();
 }
 

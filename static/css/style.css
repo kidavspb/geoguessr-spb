@@ -1396,6 +1396,10 @@ h1, h2 {
     outline-offset: 2px;
 }
 
+.pointer-opened #cancel-new-game:focus-visible {
+    outline: none;
+}
+
 .unranked-notice {
     margin-bottom: 1.25rem;
     color: var(--navy);
