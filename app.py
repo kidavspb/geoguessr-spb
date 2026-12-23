@@ -344,21 +344,53 @@ def _location_payload(game, rnd):
     return payload
 
 
-def _game_payload(game, *, resumed=False):
-    """Один контракт для новой, возобновлённой и ежедневной игры."""
-    payload = {
+def _game_summary(game):
+    """Данные стартового экрана без токена, имени и координат панорамы."""
+    return {
         'game_id': game.id,
-        'game_token': game_tokens.dumps(game.id),
-        'player_name': game.player_name,
         'total_rounds': ROUNDS_PER_GAME,
         'total_score': game.total_score or 0,
         'time_limit': game.time_limit,
         'no_move': bool(game.no_move),
         'daily': game.daily_date is not None,
+        **_territory_payload(game.difficulty, game.district_id),
+    }
+
+
+def _resume_preview():
+    """Проверить игру из cookie и её активный раунд одним чтением."""
+    game_id = session.get('game_id')
+    if not game_id:
+        return None
+    row = db.session.query(GameSession, GameRound.round_number).join(
+        GameRound, (GameRound.session_id == GameSession.id) &
+        (GameRound.round_number == GameSession.current_round + 1),
+    ).filter(
+        GameSession.id == game_id, GameSession.completed_at.is_(None),
+        GameRound.round_number.between(1, ROUNDS_PER_GAME),
+        GameRound.answered_at.is_(None),
+        GameRound.gen_latitude.between(-90, 90), GameRound.gen_longitude.between(-180, 180),
+    ).first()
+    if not row:
+        return None
+    game, number = row
+    if game.difficulty == DISTRICT_MODE:
+        if not is_valid_district_id(game.district_id):
+            return None
+    elif game.difficulty not in DIFFICULTY_SETTINGS:
+        return None
+    return {**_game_summary(game), 'resumed': True, 'location': {'round': number}}
+
+
+def _game_payload(game, *, resumed=False):
+    """Один контракт для новой, возобновлённой и ежедневной игры."""
+    payload = {
+        **_game_summary(game),
+        'game_token': game_tokens.dumps(game.id),
+        'player_name': game.player_name,
         'daily_unranked': game.daily_unranked,
         'resumed': resumed,
         'game_over': game.completed_at is not None,
-        **_territory_payload(game.difficulty, game.district_id),
     }
     if not payload['game_over']:
         active = GameRound.query.filter_by(
@@ -605,7 +637,7 @@ def _select_tab_game():
 @app.after_request
 def _report_request_timing(response):
     """Отделить медленный сервер от медленного SDK/тайлов в диагностике."""
-    if request.path.startswith('/api/game/'):
+    if request.path.startswith('/api/game/') or (request.endpoint == 'index' and session.get('game_id')):
         # Результаты, координаты текущего раунда и доступ вкладки приватны.
         response.headers['Cache-Control'] = 'private, no-store'
     elif request.path.startswith('/static/') and request.args.get('v'):
@@ -705,13 +737,21 @@ def index():
                         f'в «Петербургском следопыте»')
             og_description = 'Тебе достанутся те же 5 панорам. Сможешь точнее?'
 
+    resume = {}
+    try:
+        resume['resume_preview'] = _resume_preview()
+    except SQLAlchemyError:
+        db.session.rollback()
+        app.logger.exception('Не удалось проверить партию на стартовом экране')
+
     return render_template('index.html',
                            yandex_api_key=YANDEX_MAPS_API_KEY,
                            resume_url=url_for('resume_game'),
                            metrika_id=METRIKA_ID,
                            halloween=halloween_active(HALLOWEEN_MODE),
                            og_title=og_title,
-                           og_description=og_description)
+                           og_description=og_description,
+                           **resume)
 
 
 @app.route('/healthz')

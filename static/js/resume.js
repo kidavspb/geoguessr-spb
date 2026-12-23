@@ -105,11 +105,12 @@ function renderProgress(data, resume) {
     // location.round уже учитывает принятый ответ между раундами.
     const round = data.location.round;
     const progress = resume.querySelector('.resume-progress');
-    progress.replaceChildren();
-    for (let i = 1; i <= data.total_rounds; i++) {
-        const segment = document.createElement('span');
-        if (i === round) segment.className = 'current';
-        progress.append(segment);
+    if (progress.childElementCount !== data.total_rounds) {
+        progress.replaceChildren();
+        for (let i = 0; i < data.total_rounds; i++) progress.append(document.createElement('span'));
+    }
+    for (let i = 0; i < progress.childElementCount; i++) {
+        progress.children[i].classList.toggle('current', i + 1 === round);
     }
     document.getElementById('resume-round').textContent = `Раунд ${round} из ${data.total_rounds}`;
     resume.setAttribute('aria-describedby', 'resume-round');
@@ -129,6 +130,7 @@ export function hideResumeButton() {
     loadId++;
     offered = null;
     actions.removeAttribute('aria-busy');
+    actions.inert = false;
     renderOffer();
 }
 
@@ -141,21 +143,33 @@ export function isGameUnavailable({ ok, status, data }) {
     return ok ? !data.available : [401, 403, 404, 409, 410].includes(status);
 }
 
-/** Без игры в этой вкладке можно предложить последнюю партию из cookie.
- * Запоминаем токен: соседняя вкладка может начать другую партию до клика.
- */
-export async function offerResume(checkCookie = false) {
+/** Cookie общая для всех вкладок, а сохранённая партия вкладки имеет приоритет. */
+export function initialResumePreview() {
+    if (!actions.dataset.preview || !actions.dataset.resumeUrl) return null;
+    const preview = JSON.parse(actions.dataset.preview);
+    delete actions.dataset.preview;
+    if (!saved || saved.id === preview.game_id) return preview;
+    renderOffer();
+    return null;
+}
+
+export async function offerResume(checkCookie = false, preview = null) {
     if (!actions.dataset.resumeUrl) return;
-    if (!saved && !offered && !actions.hasAttribute('aria-busy') && !checkCookie) return;
+    if (!preview && !saved && !offered && !actions.hasAttribute('aria-busy') && !checkCookie) return;
     const generation = ++loadId;
-    actions.setAttribute('aria-busy', 'true');
-    const response = await api.resume(saved?.token);
-    if (loadId !== generation) return;
-    if (isGameUnavailable(response)) {
-        forgetGame();
-        return;
+    let data = preview;
+    // В новой вкладке нужно получить токен до того, как другая игра сменит cookie.
+    if (!preview || !saved) {
+        actions.setAttribute('aria-busy', 'true');
+        actions.inert = true;
+        const response = await api.resume(saved?.token);
+        if (loadId !== generation) return;
+        if (isGameUnavailable(response)) {
+            forgetGame();
+            return;
+        }
+        data = response.ok ? response.data : null;
     }
-    const data = response.ok ? response.data : null;
     // При сбое связи доступен повтор, но неизвестный прогресс не рисуем.
     offered = {
         token: data?.game_token || saved?.token,
@@ -164,6 +178,7 @@ export async function offerResume(checkCookie = false) {
     };
     renderOffer();
     actions.removeAttribute('aria-busy');
+    actions.inert = false;
     return data;
 }
 

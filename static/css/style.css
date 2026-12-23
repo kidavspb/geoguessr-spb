@@ -236,8 +236,7 @@ h1, h2 {
 }
 
 /* Единый ритм кнопок стартового экрана */
-#start-screen .btn,
-.start-actions[aria-busy] {
+#start-screen .btn {
     margin-bottom: 0.65rem;
 }
 
@@ -246,11 +245,6 @@ h1, h2 {
     display: grid;
 }
 
-.start-actions[aria-busy] {
-    height: 3rem;
-}
-
-.start-actions[aria-busy] .btn,
 .start-actions:not(.is-split) svg,
 .start-actions:not(.is-split) .resume-progress {
     display: none;

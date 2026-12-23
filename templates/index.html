@@ -93,14 +93,19 @@
                 <!-- Баннер челленджа: показывается при заходе по ссылке-вызову -->
                 <div class="challenge-banner hidden" id="challenge-banner"></div>
 
+                {% set game = resume_preview if resume_url and resume_preview and not request.args.get('challenge') else none %}
+                {% set district = game and game.district_name %}
+                {% set territory = {'center': 0, 'hard': 2}.get(game.difficulty, 1) %}
+                {% set territory_name = game.difficulty_name if game else 'Средняя' %}
                 <fieldset class="input-group settings-group" id="difficulty-group"
                           aria-labelledby="territory-title">
                     <div class="setting-header">
                         <span class="setting-label" id="territory-title">Территория</span>
                         <output class="setting-value" id="territory-value"
-                                for="territory-range">Средняя</output>
+                                for="territory-range">{{ territory_name }}</output>
                     </div>
-                    <div class="territory-control" id="territory-control">
+                    <div class="territory-control{% if district %} district-active{% endif %}" id="territory-control"
+                         style="--territory-position: {{ territory * 50 }}%">
                         <div class="territory-slider-wrap">
                             <div class="territory-track" aria-hidden="true">
                                 <span class="territory-tick"></span>
@@ -108,16 +113,14 @@
                                 <span class="territory-tick"></span>
                             </div>
                             <input type="range" class="territory-slider" id="territory-range"
-                                   min="0" max="2" step="1" value="1"
-                                   aria-labelledby="territory-title" aria-valuetext="Средняя">
+                                   min="0" max="2" step="1" value="{{ territory }}"
+                                   aria-labelledby="territory-title" aria-valuetext="{{ territory_name }}">
                         </div>
                         <div class="territory-labels">
-                            <button type="button" class="territory-label" data-territory-index="0"
-                                    aria-pressed="false">Центр</button>
-                            <button type="button" class="territory-label" data-territory-index="1"
-                                    aria-pressed="true">Средняя</button>
-                            <button type="button" class="territory-label" data-territory-index="2"
-                                    aria-pressed="false">Весь город</button>
+                            {% for name in ('Центр', 'Средняя', 'Весь город') %}
+                            <button type="button" class="territory-label" data-territory-index="{{ loop.index0 }}"
+                                    aria-pressed="{{ 'true' if not district and territory == loop.index0 else 'false' }}">{{ name }}</button>
+                            {% endfor %}
                         </div>
                     </div>
                     {# Rollout guard: старый worker может перечитать новый template
@@ -133,7 +136,7 @@
                             <img class="district-action-emblem hidden" alt="" aria-hidden="true"
                                  width="22" height="22" decoding="async">
                         </span>
-                        <span id="district-action-label">Выбрать конкретный район</span>
+                        <span id="district-action-label">{{ district or 'Выбрать конкретный район' }}</span>
                         <span class="district-action-chevron" aria-hidden="true">›</span>
                     </button>
                 </fieldset>
@@ -141,18 +144,18 @@
                 <fieldset class="input-group settings-group" id="timer-group">
                     <legend class="setting-label">Время на раунд</legend>
                     <div class="segmented-control">
-                        <input type="radio" name="round-time" id="timer-60" value="60">
+                        <input type="radio" name="round-time" id="timer-60" value="60"{% if game.time_limit == 60 %} checked{% endif %}>
                         <label for="timer-60">1 мин</label>
-                        <input type="radio" name="round-time" id="timer-180" value="180">
+                        <input type="radio" name="round-time" id="timer-180" value="180"{% if game.time_limit == 180 %} checked{% endif %}>
                         <label for="timer-180">3 мин</label>
-                        <input type="radio" name="round-time" id="timer-unlimited" value="0" checked>
+                        <input type="radio" name="round-time" id="timer-unlimited" value="0"{% if not game.time_limit %} checked{% endif %}>
                         <label for="timer-unlimited"><span aria-hidden="true">∞</span> Без лимита</label>
                     </div>
                 </fieldset>
 
                 <div class="input-group settings-group movement-group" id="move-group">
                     <label class="move-setting" for="movement-toggle">
-                        <input type="checkbox" id="movement-toggle" role="switch" checked
+                        <input type="checkbox" id="movement-toggle" role="switch"{% if not game.no_move %} checked{% endif %}
                                aria-labelledby="movement-title"
                                aria-describedby="movement-description">
                         <span class="move-mode-icon" aria-hidden="true">
@@ -160,31 +163,40 @@
                             <span class="move-emoji move-emoji-fixed">📍</span>
                         </span>
                         <span class="move-setting-copy">
-                            <span class="move-setting-title" id="movement-title">Можно перемещаться</span>
-                            <small id="movement-description">Свободно перемещайтесь по панораме</small>
+                            <span class="move-setting-title" id="movement-title">{{ 'Нельзя' if game.no_move else 'Можно' }} перемещаться</span>
+                            <small id="movement-description">{{ 'Начальная точка обзора зафиксирована' if game.no_move else 'Свободно перемещайтесь по панораме' }}</small>
                         </span>
                         <span class="switch-control" aria-hidden="true"></span>
                     </label>
                 </div>
 
-                <div id="resume-game" class="start-actions"
+                <div id="resume-game" class="start-actions{% if game %} is-split{% endif %}"
                      data-resume-url="{{ resume_url }}"
-                     {% if resume_url and session.get('game_id') %}aria-busy="true"{% endif %}>
-                    <button type="button" id="resume-btn" class="btn hidden">
+                     {% if resume_preview %}data-preview='{{ resume_preview | tojson }}'{% endif %}
+                     {% if resume_url and resume_preview is undefined and session.get('game_id') %}aria-busy="true"{% endif %}>
+                    <button type="button" id="resume-btn" class="btn{% if not game %} hidden{% endif %}"
+                            {% if game %}aria-describedby="resume-round"{% endif %}>
                         <svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true">
                             <path d="M4 3.9a1.8 1.8 0 0 1 2.73-1.54l10.1 6.1a1.8 1.8 0 0 1 0 3.08l-10.1 6.1A1.8 1.8 0 0 1 4 16.1Z"/>
                         </svg>
                         <span>
                             <span id="resume-label">Продолжить</span>
-                            <span class="resume-progress" aria-hidden="true"></span>
+                            <span class="resume-progress" aria-hidden="true">
+                                {% if game %}
+                                {% for number in range(1, game.total_rounds + 1) %}
+                                <span{% if number == game.location.round %} class="current"{% endif %}></span>
+                                {% endfor %}
+                                {% endif %}
+                            </span>
                         </span>
                     </button>
-                    <button type="button" id="start-btn" class="btn btn-primary">
+                    <button type="button" id="start-btn" class="btn{% if not game %} btn-primary{% endif %}"
+                            {% if resume_preview %}aria-haspopup="dialog"{% endif %}>
                         <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor"
                              stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
                             <path d="M10 3v14M3 10h14"/>
                         </svg>
-                        <span id="start-label">Начать игру</span>
+                        <span id="start-label">{{ 'Новая игра' if game else 'Начать игру' }}</span>
                     </button>
                 </div>
                 <button id="daily-btn" class="btn btn-secondary">🗓 Вызов дня</button>
@@ -204,7 +216,7 @@
             <h2 id="new-game-title">Начать новую игру?</h2>
             <p id="new-game-intro">У тебя осталась незавершённая игра.</p>
             <p id="saved-game-summary">
-                <strong id="resume-round"></strong>
+                <strong id="resume-round">{% if game %}Раунд {{ game.location.round }} из {{ game.total_rounds }}{% endif %}</strong>
                 <strong id="resume-score"></strong>
                 <span id="resume-settings"></span>
             </p>

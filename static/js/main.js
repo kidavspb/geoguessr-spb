@@ -6,7 +6,7 @@ import { state } from './state.js';
 import { plural, escapeHtml, getScoreClass, showScreen, showToast, reachGoal, randomPlayerName } from './utils.js';
 import { api } from './api.js';
 import {
-    offerResume, hideResumeButton, resumeOffer, isGameUnavailable, preserveOfferedGame,
+    initialResumePreview, offerResume, hideResumeButton, resumeOffer, isGameUnavailable, preserveOfferedGame,
     restoreInput, rememberGame, forgetGame, savedDeadline, rememberDeadline
 } from './resume.js';
 import {
@@ -58,9 +58,11 @@ function setTerritoryState(difficulty, districtId = null, districtName = null) {
 document.addEventListener('DOMContentLoaded', () => {
     initPlayerName();
     initEventListeners();
-    initToggles();
     initChallengeFromUrl();
-    initStartActions({ restoreSettings: true });
+    const preview = initialResumePreview();
+    if (preview && !state.challengeToken) applyGameSettings(preview);
+    initToggles();
+    initStartActions({ restoreSettings: true, preview });
     initDailyButton();
     checkYandexMapsAPI();
 });
@@ -204,17 +206,21 @@ function sameSettings(rules) {
         settings.timeLimit === rules.timeLimit && settings.noMove === rules.noMove;
 }
 
-async function initStartActions({ restoreSettings = false, checkCookie = false } = {}) {
+function applyGameSettings(data) {
+    const rules = gameSettings(data);
+    setTerritoryState(rules.difficulty, rules.districtId, data.district_name);
+    settings.timeLimit = rules.timeLimit;
+    settings.noMove = rules.noMove;
+}
+
+async function initStartActions({ restoreSettings = false, checkCookie = false, preview = null } = {}) {
     const initial = { ...settings };
-    const data = await offerResume(checkCookie);
+    const data = await offerResume(checkCookie, preview);
     if (!data || data.game_over || state.challengeToken) return;
 
     // Пока шёл запрос, игрок мог уже выбрать настройки новой партии.
-    if (restoreSettings && sameSettings(initial) && !chaseModeOn()) {
-        const rules = gameSettings(data);
-        setTerritoryState(rules.difficulty, rules.districtId, data.district_name);
-        settings.timeLimit = rules.timeLimit;
-        settings.noMove = rules.noMove;
+    if (restoreSettings && data !== preview && sameSettings(initial) && !chaseModeOn()) {
+        applyGameSettings(data);
         syncSettingsControls();
     }
     syncStartPriority();
