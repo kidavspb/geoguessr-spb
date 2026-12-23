@@ -11,6 +11,25 @@ def _headers(game):
     return {'X-Game-Token': game['game_token']}
 
 
+def test_index_only_includes_public_summary_of_playable_round(client, app):
+    assert 'data-preview=' not in client.get('/').text
+    started = client.post('/api/game/start', json={'player_name': 'Лоцман'}).get_json()
+    current = guess_at_target(client, started['location'])['next_location']
+    response = client.get('/')
+    assert response.cache_control.private and response.cache_control.no_store
+    assert 'class="start-actions is-split"' in response.text
+    assert 'Раунд 2 из 5' in response.text
+    assert 'Лоцман' not in response.text and started['game_token'] not in response.text
+    assert 'game_token' not in response.text and 'latitude' not in response.text
+
+    with app.app_context():
+        rnd = db.session.get(GameRound, current['round_id'])
+        assert rnd.started_at is None
+        db.session.delete(rnd)
+        db.session.commit()
+    assert 'data-preview=' not in client.get('/').text
+
+
 def test_tabs_keep_their_own_rounds_and_results_after_another_start(client, app):
     one = client.post('/api/game/start', json={'player_name': 'Один'}).get_json()
     two = client.post('/api/game/start', json={'player_name': 'Два'}).get_json()
@@ -121,6 +140,7 @@ def test_resume_completed_game_only_recovers_its_summary(client):
         location = guess_at_target(client, location).get('next_location')
     # На чистом старте не предлагаем доиграть уже завершённую партию.
     assert client.get('/api/game/resume').get_json() == {'available': False}
+    assert 'data-preview=' not in client.get('/').text
     # Вкладка могла потерять ответ на последнее нажатие.
     finished = client.get('/api/game/resume', headers=_headers(started)).get_json()
     assert finished['game_over'] and 'location' not in finished

@@ -542,6 +542,39 @@ def test_online_resends_pending_guess_once_and_ignores_late_reply_after_back(pag
     expect(page.locator('#result-screen')).not_to_have_class(re.compile('active'))
 
 
+def test_resume_visible_before_scripts_and_verified_on_click(page, server):
+    from test_settings import _expect_settings
+
+    page.goto(server)
+    page.get_by_role('button', name='Центр', exact=True).click()
+    page.locator('label[for=timer-60]').click()
+    page.get_by_role('switch').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+
+    requests = []
+    page.on('request', lambda r: requests.append(r) if r.url.endswith('/game/resume') else None)
+    # Удерживаем входной модуль до проверки первого кадра.
+    pending = []
+    page.route('**/static/js/main.js*', lambda route: pending.append(route))
+    page.reload(wait_until='commit')
+    resume = page.locator('#resume-btn')
+    expect(resume).to_be_visible()
+    expect(resume).to_have_accessible_description('Раунд 2 из 5')
+    expect(resume.locator('.current:nth-child(2)')).to_have_count(1)
+    expect(page.locator('#start-btn')).to_have_text('Новая игра')
+    _expect_settings(page, 'Центр', '60', can_move=False)
+    pending[0].continue_()
+    page.wait_for_load_state('load')
+    assert not requests
+    _expect_settings(page, 'Центр', '60', can_move=False)
+    resume.click()
+    _wait_round(page, 2)
+    assert len(requests) == 1
+
+
 def test_resume_priority_uses_active_settings_and_preserves_saved_round(page, server):
     from test_settings import _expect_settings
 
