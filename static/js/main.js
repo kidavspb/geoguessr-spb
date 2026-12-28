@@ -23,16 +23,15 @@ import {
     initDistrictPicker, openDistrictPicker, closeDistrictPicker,
     districtDisplayName
 } from './districts.js';
-import {
-    CHASE_TIME_LIMIT, initHalloween, chaseModeOn, setChaseGame,
-    resetChase, updateChase, chaseCaught, endChase, wasCaught, resumeChaseSound
-} from './halloween.js';
 
 const { settings, game } = state;
 const TERRITORIES = ['center', 'medium', 'hard'];
 const TERRITORY_NAMES = ['Центр', 'Средняя', 'Весь город'];
 const startActions = document.getElementById('resume-game');
 const newGameDialog = document.getElementById('new-game-dialog');
+const panoramaDialog = document.getElementById('panorama-dialog');
+const defaultDailyHint = document.getElementById('daily-hint').textContent;
+let halloween = null;
 let districtActionIconLoadId = 0;
 let dailyInfoLoadId = 0;
 
@@ -55,16 +54,29 @@ function setTerritoryState(difficulty, districtId = null, districtName = null) {
 }
 
 // Инициализация при загрузке страницы
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
     initPlayerName();
+    const peek = document.getElementById('horseman-peek');
+    if (peek) {
+        try {
+            halloween = await import('./halloween.js');
+        } catch (error) {
+            // Сбой сезонного модуля не должен отключить обычную игру.
+            peek.classList.add('hidden');
+            console.error('Не удалось загрузить сезонный режим:', error);
+        }
+    }
     initEventListeners();
     initChallengeFromUrl();
     const preview = initialResumePreview();
     if (preview && !state.challengeToken) applyGameSettings(preview);
-    initToggles();
-    initStartActions({ restoreSettings: true, preview });
+    const alreadyEdited = initToggles();
+    initStartActions({ restoreSettings: !alreadyEdited, preview });
     initDailyButton();
-    checkYandexMapsAPI();
+    for (const id of ['yandex-maps-v2', 'yandex-maps-v3']) {
+        document.getElementById(id).addEventListener('error', syncMapsNotice);
+    }
+    syncMapsNotice();
 });
 
 /**
@@ -73,6 +85,7 @@ document.addEventListener('DOMContentLoaded', () => {
  */
 function initPlayerName() {
     const input = document.getElementById('player-name');
+    if (input.value || input === document.activeElement) return;
     let name = null;
     try {
         name = localStorage.getItem('playerName');
@@ -87,7 +100,9 @@ function initPlayerName() {
  */
 function initEventListeners() {
     // Стартовый экран
-    document.getElementById('start-btn').addEventListener('click', event => requestStart(event, { chase: chaseModeOn() }));
+    document.getElementById('start-btn').addEventListener('click', event => {
+        requestStart(event, { chase: halloween?.chaseModeOn() });
+    });
     document.getElementById('resume-btn').addEventListener('click', event => requestStart(event, { resume: true }));
     document.getElementById('daily-btn').addEventListener('click', event => requestStart(event, { daily: true }));
     document.getElementById('cancel-new-game').addEventListener('click', () => newGameDialog.close());
@@ -97,13 +112,13 @@ function initEventListeners() {
     });
     // Хэллоуинская погоня: всадник за логотипом есть только в сезон (см. halloween.py)
     let timeBeforeChase = 0;
-    initHalloween({
+    halloween?.initHalloween({
         onModeChange: on => {
             // Без лимита погоне нечего показывать: на время режима — минута,
             // а «Без лимита» возвращается при выходе из него.
             if (on) {
                 timeBeforeChase = settings.timeLimit;
-                if (!settings.timeLimit) settings.timeLimit = CHASE_TIME_LIMIT;
+                if (!settings.timeLimit) settings.timeLimit = halloween.CHASE_TIME_LIMIT;
             } else if (!timeBeforeChase) {
                 settings.timeLimit = 0;
             }
@@ -219,7 +234,7 @@ async function initStartActions({ restoreSettings = false, checkCookie = false, 
     if (!data || data.game_over || state.challengeToken) return;
 
     // Пока шёл запрос, игрок мог уже выбрать настройки новой партии.
-    if (restoreSettings && data !== preview && sameSettings(initial) && !chaseModeOn()) {
+    if (restoreSettings && data !== preview && sameSettings(initial) && !halloween?.chaseModeOn()) {
         applyGameSettings(data);
         syncSettingsControls();
     }
@@ -235,10 +250,23 @@ function syncStartPriority() {
 /** Настройки стартового экрана используют нативные controls, а
  * state.settings остаётся единым состоянием, которое уходит на сервер. */
 function initToggles() {
+    // Нативные поля работают ещё до загрузки модулей. Сохраняем ввод игрока,
+    // если он уже изменил исходные значения из HTML.
+    const range = document.getElementById('territory-range');
+    const timer = document.querySelector('input[name="round-time"]:checked');
+    const movement = document.getElementById('movement-toggle');
+    const changedRange = range.value !== range.defaultValue;
+    const changedTimer = timer && !timer.defaultChecked;
+    const changedMovement = movement.checked !== movement.defaultChecked;
+    if (changedRange) setTerritoryState(TERRITORIES[range.value]);
+    if (changedTimer) settings.timeLimit = Number(timer.value);
+    if (changedMovement) settings.noMove = !movement.checked;
+
     initTerritoryControl();
     initTimeControl();
     initMovementControl();
     syncSettingsControls();
+    return changedRange || changedTimer || changedMovement;
 }
 
 function initTerritoryControl() {
@@ -395,8 +423,7 @@ function syncMovementControl() {
 }
 
 /**
- * Кнопка «Вызов дня»: показывает, сыграл ли уже игрок и сколько человек
- * прошло сегодняшний набор точек.
+ * Под кнопкой «Вызов дня» показываем результат и число участников.
  */
 async function initDailyButton() {
     const loadId = ++dailyInfoLoadId;
@@ -407,14 +434,16 @@ async function initDailyButton() {
 
         const parts = [];
         if (data.played) {
-            parts.push(`Ты уже сыграл: ${data.your_score} ${plural(data.your_score, ['очко', 'очка', 'очков'])}`);
-            if (data.daily_unranked) parts.push('вне зачёта дня');
+            const score = data.your_score;
+            const points = plural(score, ['очко', 'очка', 'очков']);
+            parts.push(`${score.toLocaleString('ru-RU')} ${points}${data.daily_unranked ? ' вне зачёта' : ''}`);
         }
-        if (data.players_today > 0) {
-            parts.push(`сегодня сыграли: ${data.players_today}`);
+        const players = data.players_today;
+        if (players > 0) {
+            const count = `${players.toLocaleString('ru-RU')} ${plural(players, ['игрок', 'игрока', 'игроков'])}`;
+            parts.push(data.played ? count : `Сегодня ${count}`);
         }
-        hint.textContent = parts.join(' · ');
-        hint.classList.toggle('hidden', !parts.length);
+        hint.textContent = parts.join(' · ') || defaultDailyHint;
     } catch (error) {
         console.error('Ошибка загрузки вызова дня:', error);
     }
@@ -425,13 +454,16 @@ async function initDailyButton() {
  * автора челленджа; параметры игры берутся из его партии.
  */
 async function initChallengeFromUrl() {
-    const token = new URLSearchParams(window.location.search).get('challenge');
+    const token = new URLSearchParams(window.location.search).get('challenge')?.trim();
     if (!token) return;
     // Токен известен из URL сразу: быстрый клик «Начать» не должен случайно
     // запустить обычную игру, пока декоративный запрос данных соперника летит.
     state.challengeToken = token;
 
     const banner = document.getElementById('challenge-banner');
+    // Сервер уже получил публичные условия вместе с OG-превью. Для старого
+    // HTML или неизвестной ссылки остаётся прежняя проверка через API.
+    if (!banner.classList.contains('hidden')) return;
     const { ok, status, data } = await api.challengeInfo(token);
     if (state.challengeToken !== token) return;
 
@@ -474,51 +506,56 @@ function leaveChallengeMode(message = null) {
     for (const id of ['difficulty-group', 'timer-group', 'move-group']) {
         document.getElementById(id).classList.remove('hidden');
     }
-    document.getElementById('horseman-peek')?.classList.remove('hidden');
+    if (halloween) document.getElementById('horseman-peek').classList.remove('hidden');
     window.history.replaceState(null, '', window.location.pathname);
     if (message) initStartActions({ restoreSettings: true });
 }
 
-/**
- * Предупреждение, если Яндекс.Карты не загрузились
- */
-const PANORAMAS_UNAVAILABLE =
-    '⚠️ Панорамы Яндекса сейчас недоступны — игру начать не получится. Попробуйте позже.';
-
-function checkYandexMapsAPI() {
-    setTimeout(() => {
-        const errors = window.yandexMapsLoadErrors || {};
-        if (errors.v2) {
-            showMapsWarning(PANORAMAS_UNAVAILABLE);
-        } else if (errors.v3) {
-            showMapsWarning('⚠️ Карта Яндекса пока не загрузилась — в игре её можно будет загрузить повторно.');
-        }
-    }, 10000);
+/** Ошибка загрузки видна рядом с кнопками до следующей успешной попытки. */
+function syncMapsNotice() {
+    const errors = window.yandexMapsLoadErrors || {};
+    const warning = document.querySelector('#launch-note .api-warning');
+    const message = errors.v2 ? 'Панорамы Яндекса сейчас недоступны'
+        : errors.v3 ? 'Карта Яндекса не загрузилась' : '';
+    warning.classList.toggle('hidden', !message);
+    document.getElementById('daily-hint').classList.toggle('hidden', !!message);
+    if (warning.textContent !== message) warning.textContent = message;
 }
 
-/** Предупреждение над кнопкой «Начать» о недоступных сервисах Яндекса. */
-function showMapsWarning(text) {
-    let warning = document.querySelector('.api-warning');
-    if (!warning) {
-        warning = document.createElement('div');
-        warning.className = 'api-warning';
-        startActions.before(warning);
-    }
-    warning.textContent = text;
-}
-
-/** Создаём новую партию только после успешной загрузки SDK панорам.
- * Продолжению уже начатой игры SDK может не понадобиться (повтор ответа, итоги). */
-async function createGame(opts) {
+/** Сбой до входа в раунд не создаёт игру и не меняет сохранённую партию. */
+async function checkStartPanorama(opts, action, resumed = null) {
     try {
         await ymapsV2Ready();
-    } catch (error) {
-        showMapsWarning(PANORAMAS_UNAVAILABLE);
+    } catch {
         api.reportSdkUnavailable('v2');
-        return null;
-    }
-    document.querySelector('.api-warning')?.remove();
+        syncMapsNotice();
+        if (!document.getElementById('start-screen').classList.contains('active')) return false;
 
+        let detail = 'Новая игра не началась. Настройки остались на месте.';
+        if (resumed) {
+            detail = resumed.location?.remaining_ms > 0
+                ? 'Прогресс сохранён. Таймер раунда продолжает идти.'
+                : 'Прогресс сохранён. Можно вернуться к партии позже.';
+        } else if (opts.daily) {
+            detail = 'Сбой загрузки не расходует попытку в вызове дня.';
+        }
+        document.getElementById('panorama-dialog-detail').textContent = detail;
+        panoramaDialog.returnValue = '';
+        panoramaDialog.onclose = () => {
+            panoramaDialog.onclose = null;
+            action.focus({ preventScroll: true });
+            // Игрок уже подтвердил замену партии. При повторе продолжения
+            // заново читаем прогресс и оставшееся время с сервера.
+            if (panoramaDialog.returnValue === 'retry') startGame(opts);
+        };
+        panoramaDialog.showModal();
+        return false;
+    }
+    syncMapsNotice();
+    return document.getElementById('start-screen').classList.contains('active');
+}
+
+function createGame(opts) {
     const input = document.getElementById('player-name');
     input.value = input.value.trim() || randomPlayerName();
     try {
@@ -530,7 +567,7 @@ async function createGame(opts) {
         player_name: input.value,
         difficulty: settings.difficulty,
         district_id: settings.difficulty === 'district' ? settings.districtId : null,
-        time_limit: settings.timeLimit || (opts.chase ? CHASE_TIME_LIMIT : null),
+        time_limit: settings.timeLimit || (opts.chase ? halloween.CHASE_TIME_LIMIT : null),
         no_move: settings.noMove,
         challenge_token: opts.chase ? null : state.challengeToken,
         daily: !!opts.daily
@@ -538,7 +575,8 @@ async function createGame(opts) {
 }
 
 function requestStart(event, opts) {
-    if (state.gameStarting || startActions.hasAttribute('aria-busy') || newGameDialog.open) return;
+    if (state.gameStarting || startActions.hasAttribute('aria-busy') ||
+            newGameDialog.open || panoramaDialog.open) return;
     const offer = resumeOffer();
     if (opts.resume || !offer || offer.data?.game_over || (opts.daily && offer.data?.daily)) {
         startGame(opts);
@@ -560,16 +598,20 @@ async function startGame(opts) {
     if (state.gameStarting) return;
     const offer = opts.resume ? resumeOffer() : null;
     if (opts.resume && !offer) return;
-    if (offer?.chase) resumeChaseSound();
+    if (offer?.chase) halloween?.resumeChaseSound();
     state.gameStarting = true;
     stopRoundTimer();
     document.getElementById('start-btn').disabled = true;
     document.getElementById('resume-btn').disabled = true;
     document.getElementById('daily-btn').disabled = true;
+    // Быстрый старт не должен мигать. Долгое ожидание SDK или сервера
+    // обозначаем только на той кнопке, которую выбрал игрок.
+    const action = document.getElementById(offer ? 'resume-btn' : opts.daily ? 'daily-btn' : 'start-btn');
+    const busyTimer = setTimeout(() => action.setAttribute('aria-busy', 'true'), 350);
 
     try {
+        if (!offer && !await checkStartPanorama(opts, action)) return;
         const response = offer ? await api.resume(offer.token) : await createGame(opts);
-        if (!response) return;
         const { ok, status, data } = response;
         if (offer && (!ok || !data.available)) {
             if (isGameUnavailable(response)) forgetGame();
@@ -599,8 +641,14 @@ async function startGame(opts) {
             if (response.networkError && !resumeOffer()) initStartActions({ checkCookie: true });
             return;
         }
-        state.finalResults = null;
+        // Остаток времени актуален на момент ответа /resume. Пока ждём
+        // Яндекс, уже начатый раунд продолжает идти.
+        const locationReceivedAt = Date.now();
         const restored = restoreInput(data);
+        // Отправить уже зафиксированную догадку и получить итоги можно без SDK.
+        if (offer && !data.game_over && !restored.pending &&
+                !await checkStartPanorama(opts, action, data)) return;
+        state.finalResults = null;
 
         // Правила игры — из ответа сервера; настройки игрока не трогаем.
         Object.assign(game, {
@@ -612,7 +660,7 @@ async function startGame(opts) {
             daily: !!data.daily,
             dailyUnranked: !!data.daily_unranked,
             // Погоня рисует отсчёт таймера: без лимита ей нечего показывать.
-            chase: !!(opts.chase || restored.chase) && !!data.time_limit,
+            chase: !!halloween && !!(opts.chase || restored.chase) && !!data.time_limit,
         });
         if (data.game_over) {
             // Если загрузка итогов сорвётся, кнопка останется для повтора.
@@ -622,7 +670,7 @@ async function startGame(opts) {
         hideResumeButton();
         state.pendingGuess = restored.pending || null;
         rememberGame(restored.draft);
-        setChaseGame(game.chase);
+        halloween?.setChaseGame(game.chase);
         discardPreloaded(state.preloaded);
         state.preloaded = null;
         state.currentLocation = null;
@@ -666,18 +714,20 @@ async function startGame(opts) {
 
         // Панорама — главный контент раунда. Она начинает грузиться сразу, а
         // карта выбора инициализируется параллельно и не держит первый кадр.
-        const roundPromise = loadCurrentLocation(data.location || null);
+        const roundPromise = loadCurrentLocation(data.location || null, locationReceivedAt);
         initGuessMapWithRecovery();
         await roundPromise;
     } catch (error) {
         console.error('Ошибка запуска игры:', error);
         alert('Не удалось начать игру. Проверьте подключение. Детали: ' + error.message);
     } finally {
+        clearTimeout(busyTimer);
+        action.removeAttribute('aria-busy');
         state.gameStarting = false;
         document.getElementById('start-btn').disabled = false;
         document.getElementById('resume-btn').disabled = false;
         // В режиме погони вызов дня остаётся неактивным.
-        document.getElementById('daily-btn').disabled = chaseModeOn();
+        document.getElementById('daily-btn').disabled = !!halloween?.chaseModeOn();
     }
 }
 
@@ -686,6 +736,7 @@ async function initGuessMapWithRecovery() {
     try {
         const initialized = await initMap();
         if (!initialized) return;
+        syncMapsNotice();
         resetMapForNewRound();
         if (state.roundInteractive) restoreMarker();
     } catch (mapError) {
@@ -704,7 +755,7 @@ async function initGuessMapWithRecovery() {
 /**
  * Загрузка текущего раунда (панорама + сброс карты + таймер)
  */
-async function loadCurrentLocation(locationOverride = null) {
+async function loadCurrentLocation(locationOverride = null, receivedAt = Date.now()) {
     // Защита от параллельного запуска (двойной клик, поспешный повтор):
     // две одновременные загрузки панорамы оставляют пустой экран
     if (state.roundLoading || state.pendingGuess) return;
@@ -714,7 +765,7 @@ async function loadCurrentLocation(locationOverride = null) {
     state.roundLoading = true;
     state.roundInteractive = false;
     document.getElementById('guess-btn').disabled = true;
-    resetChase();
+    halloween?.resetChase();
 
     // Оверлей загрузки появится, только если раунд грузится дольше 300 мс:
     // прогретый раунд подключается мгновенно, без мелькания «Загрузки»
@@ -733,6 +784,7 @@ async function loadCurrentLocation(locationOverride = null) {
             const response = await api.getLocation();
             if (loadId !== state.roundLoadId) return;
             data = response.data;
+            receivedAt = Date.now();
 
             if (data && data.game_over) {
                 showFinalResults();
@@ -752,7 +804,7 @@ async function loadCurrentLocation(locationOverride = null) {
 
         state.currentLocation = data;
         state.currentRoundId = data.round_id;
-        const resumeDeadline = Number.isFinite(data.remaining_ms) ? Date.now() + data.remaining_ms : null;
+        const resumeDeadline = Number.isFinite(data.remaining_ms) ? receivedAt + data.remaining_ms : null;
         document.getElementById('current-round').textContent = data.round;
 
         // «Вернуться к началу» бессмысленна, когда ходить нельзя
@@ -768,6 +820,7 @@ async function loadCurrentLocation(locationOverride = null) {
 
         const loaded = await loadPanorama(data, matchingPreload);
         if (loadId !== state.roundLoadId) return;
+        syncMapsNotice();
         if (!loaded.ok) {
             if (loaded.location) state.currentLocation = loaded.location;
             return;
@@ -834,7 +887,7 @@ function resyncChangedLocation() {
 /** Возврат к прежним настройкам из неудачного поиска панорамы. */
 function returnToSettings() {
     stopRoundTimer();
-    endChase();
+    halloween?.endChase();
     clearTimeout(state.guessRetryTimer);
     state.guessSubmitting = false;
     state.pendingGuess = null;
@@ -940,7 +993,7 @@ function updateTimerDisplay() {
         document.getElementById('timer-value').textContent = `${min}:${sec}`;
     }
 
-    if (game.chase) updateChase(remainingMs, game.timeLimit * 1000);
+    if (game.chase) halloween.updateChase(remainingMs, game.timeLimit * 1000);
     if (secondsLeft <= 10) chip.classList.add('timer-low');
 
     if (secondsLeft <= 0) {
@@ -962,7 +1015,7 @@ function stopRoundTimer() {
  */
 function onRoundTimeExpired() {
     if (!state.roundInteractive || state.pendingGuess) return;
-    if (game.chase) chaseCaught();
+    if (game.chase) halloween.chaseCaught();
     sendGuess(state.guessCoords || { timed_out: true }, true);
 }
 
@@ -992,7 +1045,7 @@ function sendGuess(payload, expired = false) {
     state.roundInteractive = false;
     document.getElementById('guess-btn').disabled = true;
     stopRoundTimer();
-    if (game.chase) endChase();
+    if (game.chase) halloween.endChase();
 
     const request = {
         ...payload, round_id: state.currentRoundId,
@@ -1151,7 +1204,7 @@ function showRoundResult(data) {
 
     // Заголовок результата
     const title = document.getElementById('result-title');
-    if (game.chase && (data.timed_out || wasCaught())) {
+    if (game.chase && (data.timed_out || halloween.wasCaught())) {
         // Отмеченная к сроку точка засчитана, но погоня всё равно проиграна.
         title.textContent = 'Всадник догнал!';
     } else if (data.timed_out) {

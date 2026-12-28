@@ -349,27 +349,138 @@ def _block_panorama_sdk(route):
                   body='{"statusCode":403,"error":"Forbidden","message":"Limit is exceeded"}')
 
 
-def test_start_is_blocked_honestly_while_panorama_sdk_is_unavailable(page, server):
-    """Исчерпанный лимит Яндекса: игра не создаётся, причина названа честно."""
+@pytest.mark.parametrize('action,detail', [
+    ('start', 'Новая игра не началась'),
+    ('daily', 'не расходует попытку в вызове дня'),
+    ('resume', 'Прогресс сохранён'),
+])
+def test_start_is_blocked_honestly_while_panorama_sdk_is_unavailable(page, server, action, detail):
+    """Старт, вызов и продолжение предлагают одинаковое восстановление без потери игры."""
+    page.set_viewport_size({'width': 375, 'height': 667})
+    read_id = "async () => (await import('/static/js/state.js')).state.game.id"
+    if action == 'resume':
+        page.goto(server)
+        with page.expect_response('**/api/game/ready'):
+            page.locator('#start-btn').click()
+        expect(page.locator('.stub-pano')).to_be_visible()
+        saved = page.evaluate(read_id)
+
     page.route('**/api-maps.yandex.ru/2.1/**', _block_panorama_sdk)
-    starts, reports = [], []
-    page.on('request', lambda request: starts.append(request.url)
+    starts, reports, ready = [], [], []
+    page.on('request', lambda request: starts.append(request.post_data_json)
             if request.url.endswith('/api/game/start') else None)
     page.on('request', lambda request: reports.append(request.post_data_json)
             if request.url.endswith('/api/client/sdk_unavailable') else None)
+    page.on('request', lambda request: ready.append(request.url)
+            if request.url.endswith('/api/game/ready') else None)
     page.goto(server)
 
-    page.locator('#start-btn').click()
+    if action == 'daily':
+        page.evaluate('window.scrollTo(0, document.documentElement.scrollHeight)')
+    page.locator(f'#{action}-btn').click()
+    dialog = page.get_by_role('dialog', name='Панорамы Яндекса сейчас недоступны')
+    expect(dialog).to_be_in_viewport(ratio=1)
+    expect(dialog).to_contain_text(detail)
+    expect(dialog.get_by_role('button', name='К настройкам')).to_be_visible()
     warning = page.locator('.api-warning')
     expect(warning).to_contain_text('Панорамы Яндекса сейчас недоступны')
     expect(page.locator('#start-screen')).to_have_class(re.compile('active'))
     expect(page.locator('#start-btn')).to_be_enabled()
-    assert starts == []
+    expect(page.locator('#toast')).to_be_hidden()
+    assert starts == ready == []
     assert reports == [{'sdk': 'v2'}]
+    assert page.evaluate('window.__ymapsStats.panoramaPlayersCreated') == 0
+    assert page.evaluate('window.__ymapsStats.mapsCreated') == 0
 
-    # Сервис вернулся: следующий «Начать» сам перезагружает SDK и запускает игру.
+    # Восстановление переиспользует выбранное действие, без второго старта.
     page.unroute('**/api-maps.yandex.ru/2.1/**', _block_panorama_sdk)
-    page.locator('#start-btn').click()
+    with page.expect_request('**/api/game/ready'):
+        dialog.get_by_role('button', name='Повторить загрузку').click()
     expect(page.locator('#game-screen')).to_have_class(re.compile('active'))
-    expect(warning).to_have_count(0)
-    assert len(starts) == 1
+    expect(page.locator('.stub-pano')).to_be_visible()
+    expect(page.locator('#photo-overlay')).to_be_hidden()
+    expect(warning).to_have_class(re.compile('hidden'))
+    assert len(ready) == 1
+    if action == 'resume':
+        assert not starts and page.evaluate(read_id) == saved
+    else:
+        assert len(starts) == 1
+        assert starts[0]['daily'] == (action == 'daily')
+
+
+def test_panorama_failure_dismissal_preserves_settings_and_focus(page, server):
+    page.set_viewport_size({'width': 320, 'height': 568})
+    page.route('**/api-maps.yandex.ru/2.1/**', _block_panorama_sdk)
+    page.goto(server)
+    page.locator('#player-name').fill('Мостовой')
+    page.locator('#territory-range').press('Home')
+    page.locator('label[for=timer-60]').click()
+    button = page.locator('#start-btn')
+    button.click()
+    dialog = page.locator('#panorama-dialog')
+    expect(dialog.get_by_role('button', name='Повторить загрузку')).to_be_focused()
+    dialog.get_by_role('button', name='Повторить загрузку').click()
+    expect(dialog.get_by_role('button', name='К настройкам')).to_be_in_viewport(ratio=1)
+    page.keyboard.press('Escape')
+    expect(dialog).to_be_hidden()
+    expect(button).to_be_focused()
+    button.click()
+    dialog.get_by_role('button', name='К настройкам').click()
+    expect(button).to_be_focused()
+    expect(page.locator('#player-name')).to_have_value('Мостовой')
+    expect(page.locator('#territory-value')).to_have_text('Центр')
+    expect(page.locator('#timer-60')).to_be_checked()
+    expect(page.locator('#toast')).to_be_hidden()
+
+
+def test_new_game_confirmation_survives_panorama_retry(page, server):
+    page.goto(server)
+    page.locator('#start-btn').click()
+    expect(page.locator('.stub-pano')).to_be_visible()
+    page.route('**/api-maps.yandex.ru/2.1/**', _block_panorama_sdk)
+    page.reload()
+    starts = []
+    page.on('request', lambda r: starts.append(r) if r.url.endswith('/api/game/start') else None)
+    page.locator('#daily-btn').click()
+    page.locator('#confirm-new-game').click()
+    dialog = page.locator('#panorama-dialog')
+    expect(dialog).to_be_visible()
+    expect(page.locator('#new-game-dialog')).to_be_hidden()
+    assert not starts
+    dialog.get_by_role('button', name='К настройкам').click()
+    expect(page.locator('#resume-btn')).to_be_enabled()
+    page.locator('#daily-btn').click()
+    page.locator('#confirm-new-game').click()
+    expect(dialog).to_be_visible()
+    page.unroute('**/api-maps.yandex.ru/2.1/**', _block_panorama_sdk)
+    dialog.get_by_role('button', name='Повторить загрузку').click()
+    expect(page.locator('.stub-pano')).to_be_visible()
+    assert len(starts) == 1 and starts[0].post_data_json['daily']
+
+
+def test_slow_panorama_sdk_does_not_extend_resumed_timer(page, server):
+    """Отсчёт уже запущенного раунда идёт и во время ожидания Яндекса."""
+    page.clock.install()
+    page.goto(server)
+    page.locator('label[for=timer-60]').click()
+    with page.expect_response('**/api/game/ready'):
+        page.locator('#start-btn').click()
+    page.reload()
+    expect(page.locator('#resume-btn')).to_be_visible()
+
+    def little_time_left(route):
+        response = route.fetch()
+        data = response.json()
+        data['location']['remaining_ms'] = 8000
+        route.fulfill(response=response, json=data)
+
+    page.route('**/api/game/resume', little_time_left)
+    page.route('**/api/game/ready', lambda route: route.abort())
+    page.evaluate('window.ymaps.ready = callback => { window.releaseSdk = callback; }')
+    page.locator('#resume-btn').click()
+    page.wait_for_function('typeof window.releaseSdk === "function"')
+    page.clock.fast_forward(9000)
+    with page.expect_request('**/api/game/guess', timeout=4000) as guess:
+        page.evaluate('window.releaseSdk()')
+    assert guess.value.post_data_json['timed_out']
+    expect(page.locator('#result-title')).to_have_text('Время вышло!')

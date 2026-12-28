@@ -1,16 +1,14 @@
 /**
  * Выбор административного района на локальной SVG-карте.
  *
- * GeoJSON остаётся единственной геометрией: этот модуль только проецирует его
- * координаты в SVG path. Native select дублирует не карту, а доступный способ
- * выбора — он работает даже при ошибке загрузки geometry.
+ * Сервер готовит контуры из того же GeoJSON, по которому проверяет точки.
+ * Обычный select работает независимо от загрузки карты.
  */
 import { showScreen } from './utils.js';
 
-const GEOMETRY_URL = '/api/districts/geometry';
-const MAP_WIDTH = 1000;
-const MAP_HEIGHT = 680;
-const FULL_VIEWBOX = `0 0 ${MAP_WIDTH} ${MAP_HEIGHT}`;
+const GEOMETRY_URL = '/api/districts/map';
+// Один или несколько замкнутых контуров: M (начало), l (шаги), Z (замыкание).
+const DISTRICT_PATH = /^(?:M\d+ \d+l-?\d+ -?\d+(?: -?\d+ -?\d+)+Z)+$/;
 const EXPECTED_DISTRICT_COUNT = 18;
 const GEOMETRY_TIMEOUT_MS = 8000;
 const MAX_ZOOM = 4.5;
@@ -80,93 +78,6 @@ function setDraftDistrict(districtId) {
     updateSelectionUi();
 }
 
-function visitCoordinates(geometry, callback) {
-    if (!geometry || !Array.isArray(geometry.coordinates)) {
-        throw new Error('У района отсутствует geometry');
-    }
-    const polygons = geometry.type === 'Polygon'
-        ? [geometry.coordinates]
-        : geometry.type === 'MultiPolygon'
-            ? geometry.coordinates
-            : null;
-    if (!polygons) throw new Error(`Неподдерживаемая geometry: ${geometry.type}`);
-
-    polygons.forEach(polygon => polygon.forEach(ring => ring.forEach(coord => {
-        if (!Array.isArray(coord) || coord.length < 2 ||
-                !Number.isFinite(coord[0]) || !Number.isFinite(coord[1])) {
-            throw new Error('Некорректная координата района');
-        }
-        callback(coord[0], coord[1]);
-    })));
-}
-
-function projectedBounds(features) {
-    let minLon = Infinity;
-    let minLat = Infinity;
-    let maxLon = -Infinity;
-    let maxLat = -Infinity;
-    features.forEach(feature => visitCoordinates(feature.geometry, (lon, lat) => {
-        minLon = Math.min(minLon, lon);
-        maxLon = Math.max(maxLon, lon);
-        minLat = Math.min(minLat, lat);
-        maxLat = Math.max(maxLat, lat);
-    }));
-    if (![minLon, minLat, maxLon, maxLat].every(Number.isFinite) ||
-            minLon >= maxLon || minLat >= maxLat) {
-        throw new Error('Пустые или вырожденные границы районов');
-    }
-
-    // На широте Петербурга градус долготы примерно вдвое короче градуса
-    // широты. Эта локальная equirectangular projection нужна только для UI.
-    const lonScale = Math.cos(((minLat + maxLat) / 2) * Math.PI / 180);
-    const projectedWidth = (maxLon - minLon) * lonScale;
-    const projectedHeight = maxLat - minLat;
-    const padding = 28;
-    const scale = Math.min(
-        (MAP_WIDTH - padding * 2) / projectedWidth,
-        (MAP_HEIGHT - padding * 2) / projectedHeight,
-    );
-    const contentWidth = projectedWidth * scale;
-    const contentHeight = projectedHeight * scale;
-    const offsetX = (MAP_WIDTH - contentWidth) / 2;
-    const offsetY = (MAP_HEIGHT - contentHeight) / 2;
-
-    return {
-        project(lon, lat) {
-            return [
-                offsetX + (lon - minLon) * lonScale * scale,
-                offsetY + (maxLat - lat) * scale,
-            ];
-        },
-    };
-}
-
-function featurePath(feature, project, pointCollector) {
-    const polygons = feature.geometry.type === 'Polygon'
-        ? [feature.geometry.coordinates]
-        : feature.geometry.coordinates;
-    return polygons.map(polygon => polygon.map(ring => {
-        if (!ring.length) return '';
-        const points = ring.map(([lon, lat]) => {
-            const point = project(lon, lat);
-            pointCollector(point);
-            return `${point[0].toFixed(1)} ${point[1].toFixed(1)}`;
-        });
-        return `M${points.join('L')}Z`;
-    }).join('')).join('');
-}
-
-function pointsBounds(points) {
-    if (!points.length) return null;
-    const xs = points.map(point => point[0]);
-    const ys = points.map(point => point[1]);
-    const minX = Math.min(...xs);
-    const maxX = Math.max(...xs);
-    const minY = Math.min(...ys);
-    const maxY = Math.max(...ys);
-    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
-}
-
 function copyViewBox(box) {
     return { x: box.x, y: box.y, width: box.width, height: box.height };
 }
@@ -177,7 +88,7 @@ function viewBoxValue(box) {
 }
 
 /**
- * Начальный viewport следует не условному холсту 1000x680, а реальному bbox
+ * Начальный viewport подстраивается под реальный bbox
  * всех районов. Дополнительное расширение короткой оси до aspect ratio DOM
  * убирает второй слой letterbox, сохраняя всю разорванную геометрию города.
  */
@@ -600,29 +511,18 @@ function handleMapKeydown(event) {
     }
 }
 
-function renderGeometry(collection) {
-    if (!collection || collection.type !== 'FeatureCollection' ||
-            !Array.isArray(collection.features)) {
-        throw new Error('Сервер вернул не GeoJSON FeatureCollection');
-    }
+function renderGeometry(svg, paths) {
     const options = districtOptions();
-    const expectedIds = new Set(options.map(option => option.id));
-    const featureIds = collection.features.map(feature => feature.properties && feature.properties.id);
-    if (collection.features.length !== EXPECTED_DISTRICT_COUNT ||
-            new Set(featureIds).size !== EXPECTED_DISTRICT_COUNT ||
-            featureIds.some(id => !expectedIds.has(id))) {
-        throw new Error('GeoJSON не содержит ожидаемые 18 районов');
+    if (!paths || options.length !== EXPECTED_DISTRICT_COUNT ||
+            Object.keys(paths).length !== options.length ||
+            options.some(({ id }) => typeof paths[id] !== 'string' || !DISTRICT_PATH.test(paths[id]))) {
+        throw new Error('Нет контуров всех 18 районов');
     }
 
-    const svg = document.getElementById('district-map');
-    const { project } = projectedBounds(collection.features);
-    const allPoints = [];
     svg.replaceChildren();
-
     options.forEach(option => {
-        const feature = collection.features.find(item => item.properties.id === option.id);
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', featurePath(feature, project, point => allPoints.push(point)));
+        path.setAttribute('d', paths[option.id]);
         path.setAttribute('class', 'district-shape');
         path.setAttribute('role', 'radio');
         path.setAttribute('tabindex', '-1');
@@ -637,68 +537,65 @@ function renderGeometry(collection) {
         svg.appendChild(path);
     });
 
-    geometryBounds = pointsBounds(allPoints);
-    if (!geometryBounds || geometryBounds.width <= 0 || geometryBounds.height <= 0) {
-        throw new Error('Пустая или вырожденная SVG-геометрия');
+    // getBBox нужен только один раз и только на уже видимом экране.
+    svg.classList.remove('hidden');
+    geometryBounds = svg.getBBox();
+    if (geometryBounds.width <= 0 || geometryBounds.height <= 0) {
+        throw new Error('Пустая SVG-геометрия');
     }
-    svg.setAttribute('viewBox', FULL_VIEWBOX);
-    camera = null;
     geometryRendered = true;
-    updateCameraUi();
+    geometryPromise = null;
     updateSelectionUi();
+}
+
+function loadGeometry() {
+    if (geometryPromise) return geometryPromise;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), GEOMETRY_TIMEOUT_MS);
+    geometryPromise = fetch(GEOMETRY_URL, { signal: controller.signal })
+        .then(response => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.json();
+        })
+        .catch(error => {
+            geometryPromise = null;
+            throw error;
+        })
+        .finally(() => clearTimeout(timeout));
+    return geometryPromise;
+}
+
+function warmGeometry() {
+    if (geometryRendered || geometryPromise || navigator.connection?.saveData) return;
+    // Ошибку показываем только при открытии. После сбоя можно повторить запрос.
+    loadGeometry().catch(() => {});
 }
 
 async function ensureGeometry(openId) {
     const loading = document.getElementById('district-map-loading');
     const error = document.getElementById('district-map-error');
     const svg = document.getElementById('district-map');
-    const reset = document.getElementById('district-map-reset');
 
     if (geometryRendered) {
-        loading.classList.add('hidden');
-        error.classList.add('hidden');
-        svg.classList.remove('hidden');
         resetMapView();
         return;
     }
 
     loading.classList.remove('hidden');
     error.classList.add('hidden');
-    svg.classList.add('hidden');
-    reset.classList.add('hidden');
-    if (!geometryPromise) {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), GEOMETRY_TIMEOUT_MS);
-        geometryPromise = fetch(GEOMETRY_URL, {
-            headers: { Accept: 'application/geo+json, application/json' },
-            signal: controller.signal,
-        }).then(response => {
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            return response.json();
-        }).then(collection => {
-            renderGeometry(collection);
-            return collection;
-        }).catch(errorValue => {
-            geometryPromise = null;
-            throw errorValue;
-        }).finally(() => {
-            clearTimeout(timeout);
-        });
-    }
-
     try {
-        await geometryPromise;
+        const paths = await loadGeometry();
         if (openId !== pickerOpenId) return;
         loading.classList.add('hidden');
-        svg.classList.remove('hidden');
+        renderGeometry(svg, paths);
         resetMapView();
     } catch (loadError) {
-        console.error('Не удалось загрузить карту административных районов:', loadError);
         if (openId !== pickerOpenId) return;
+        geometryPromise = null;
+        console.error('Не удалось загрузить карту административных районов:', loadError);
         loading.classList.add('hidden');
         error.classList.remove('hidden');
         svg.classList.add('hidden');
-        reset.classList.add('hidden');
     }
 }
 
@@ -741,6 +638,10 @@ export function initDistrictPicker({ onConfirm }) {
     initialized = true;
     confirmSelection = onConfirm;
     initMapInteractions(controls.map, controls.reset);
+
+    const picker = document.getElementById('district-picker-btn');
+    picker.addEventListener('pointerenter', warmGeometry);
+    picker.addEventListener('focus', warmGeometry);
 
     controls.select.addEventListener('change', event => {
         setDraftDistrict(event.target.value);

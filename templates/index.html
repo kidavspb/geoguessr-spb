@@ -6,6 +6,17 @@
     <meta name="theme-color" content="#231c62">
     <meta name="description" content="Петербургский следопыт — игра-угадайка: осмотрись на панораме и отметь на карте, где в Санкт-Петербурге ты оказался.">
     <title>Петербургский следопыт — угадай место в Санкт-Петербурге</title>
+    {% set logo_url = url_for('static', filename='img/logo-mark.svg', v=asset_version) %}
+    {% if accent_font_url %}
+    <link rel="preload" href="{{ accent_font_url }}" as="font" type="font/woff2" crossorigin>
+    <style>
+        @font-face {
+            font-family: 'ALS SPb';
+            src: url('{{ accent_font_url }}') format('woff2');
+            font-display: swap;
+        }
+    </style>
+    {% endif %}
     <!-- Превью для мессенджеров и соцсетей (для челлендж-ссылок — с именем и счётом автора) -->
     <meta property="og:type" content="website">
     <meta property="og:title" content="{{ og_title }}">
@@ -39,17 +50,27 @@
     <link rel="icon" href="{{ url_for('static', filename=favicon_asset('favicon.ico')) }}?v={{ asset_version }}" sizes="any">
     <link rel="apple-touch-icon" sizes="180x180" href="{{ url_for('static', filename=favicon_asset('apple-touch-icon.png')) }}?v={{ asset_version }}">
     <link rel="preconnect" href="https://api-maps.yandex.ru">
+    <script>window.yandexMapsLoadErrors = {};</script>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v={{ asset_version }}">
-    <link rel="modulepreload" href="{{ url_for('static', filename='js/main.js') }}?v={{ asset_version }}">
+    {% if halloween %}
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/halloween.css') }}?v={{ asset_version }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/halloween.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/halloween-sound.js') }}">
+    {% endif %}
+    <!-- Модуль выполняется после разбора HTML. URL импортов без ?v совпадают
+         с их адресами в JS и ревалидируются при повторном визите. -->
+    <script type="module" src="{{ url_for('static', filename='js/main.js') }}?v={{ asset_version }}"></script>
     <!-- API загружаются параллельно и не блокируют первый экран. Код игры
          умеет дождаться каждого SDK и показать восстановимую ошибку. -->
-    <script>window.yandexMapsLoadErrors = {};</script>
-    <script async fetchpriority="high" id="yandex-maps-v2"
+    <script async id="yandex-maps-v2"
             src="https://api-maps.yandex.ru/2.1/?apikey={{ yandex_api_key }}&lang=ru_RU"
             onerror="window.yandexMapsLoadErrors.v2=true"></script>
     <script async fetchpriority="low" id="yandex-maps-v3"
             src="https://api-maps.yandex.ru/v3/?apikey={{ yandex_api_key }}&lang=ru_RU"
             onerror="window.yandexMapsLoadErrors.v3=true"></script>
+    {% for module in ('state', 'utils', 'api', 'resume', 'sdk', 'panorama', 'maps', 'districts') %}
+    <link rel="modulepreload" fetchpriority="low" href="{{ url_for('static', filename='js/' ~ module ~ '.js') }}">
+    {% endfor %}
 </head>
 <body>
     <!-- Стартовый экран -->
@@ -57,13 +78,14 @@
         <main class="start-layout">
             <div class="start-card">
                 <div class="start-logo-wrap{% if halloween %} has-horseman{% endif %}">
-                    <img class="start-logo" src="{{ url_for('static', filename='img/logo-mark.svg') }}" alt="Логотип «Петербургский следопыт»">
+                    <img class="start-logo" src="{{ logo_url }}" width="1551" height="1438"
+                         fetchpriority="high" alt="Логотип «Петербургский следопыт»">
                     {% if halloween %}
                     <!-- Хэллоуин (временно, см. halloween.py): из-за логотипа то
                          появляется, то исчезает Медный всадник; клик — погоня -->
                     <img class="start-logo chase-only" src="{{ url_for('static', filename='img/halloween/logo-night.svg') }}?v={{ asset_version }}"
-                         alt="Логотип «Ночь Медного всадника»">
-                    <button type="button" class="horseman-peek" id="horseman-peek"
+                         width="1551" height="1438" alt="Логотип «Ночь Медного всадника»">
+                    <button type="button" class="horseman-peek{% if challenge %} hidden{% endif %}" id="horseman-peek"
                             aria-label="Медный всадник. Включить «Ночь Медного всадника»">
                         <img src="{{ url_for('static', filename='img/halloween/horseman-peek.webp') }}?v={{ asset_version }}"
                              alt="" width="420" height="280" decoding="async">
@@ -75,12 +97,18 @@
                     {% endif %}
                 </div>
                 <h1 class="brand-title">Петербургский следопыт</h1>
-                <p class="start-tagline">Осмотрись на панораме, вспомни город и отметь на карте, где ты оказался.</p>
                 {% if halloween %}
                 <h1 class="brand-title chase-only" id="chase-title" tabindex="-1">Ночь Медного всадника</h1>
-                <p class="start-tagline chase-only">Ноябрь 1824-го. После наводнения бедный Евгений погрозил
-                    памятнику Петру — и всадник сошёл с Гром-камня. Всю ночь он гнался за Евгением
-                    по городу. Говорят, сейчас он снова на улицах.</p>
+                {% endif %}
+                <p class="start-tagline">
+                    <span class="game-intro">Осмотрись на панораме, вспомни город и отметь на карте, где ты оказался.</span>
+                    {% if halloween %}
+                    <span class="chase-only">Ноябрь 1824-го. После наводнения бедный Евгений погрозил
+                        памятнику Петру — и всадник сошёл с Гром-камня. Всю ночь он гнался за Евгением
+                        по городу. Говорят, сейчас он снова на улицах.</span>
+                    {% endif %}
+                </p>
+                {% if halloween %}
                 <p class="chase-rules chase-only"><strong>Как играть.</strong> Пять раундов на время:
                     пока ищешь место, всадник всё ближе. Отметь точку на карте, пока время
                     не вышло, — иначе раунд без очков.</p>
@@ -92,13 +120,21 @@
                 </div>
 
                 <!-- Баннер челленджа: показывается при заходе по ссылке-вызову -->
-                <div class="challenge-banner hidden" id="challenge-banner"></div>
+                <div class="challenge-banner{% if not challenge %} hidden{% endif %}" id="challenge-banner">
+                    {% if challenge %}
+                    ⚔️ <strong>{{ challenge.player_name }}</strong> бросает тебе вызов!<br>
+                    Счёт: <strong>{{ challenge.total_score }}</strong>
+                    ({{ challenge.difficulty_name }}
+                    {%- if challenge.time_limit %}, {{ challenge.time_limit // 60 ~ ' мин' if challenge.time_limit % 60 == 0 else challenge.time_limit ~ ' с' }} на раунд{% endif %}
+                    {%- if challenge.no_move %}, не сходя с места{% endif %}). Те же точки — сможешь лучше?
+                    {% endif %}
+                </div>
 
-                {% set game = resume_preview if resume_url and resume_preview and not request.args.get('challenge') else none %}
+                {% set game = resume_preview if resume_url and resume_preview and not request.args.get('challenge', '').strip() else none %}
                 {% set district = game and game.district_name %}
                 {% set territory = {'center': 0, 'hard': 2}.get(game.difficulty, 1) %}
                 {% set territory_name = game.difficulty_name if game else 'Средняя' %}
-                <fieldset class="input-group settings-group" id="difficulty-group"
+                <fieldset class="input-group settings-group{% if challenge %} hidden{% endif %}" id="difficulty-group"
                           aria-labelledby="territory-title">
                     <div class="setting-header">
                         <span class="setting-label" id="territory-title">Территория</span>
@@ -142,7 +178,7 @@
                     </button>
                 </fieldset>
 
-                <fieldset class="input-group settings-group" id="timer-group">
+                <fieldset class="input-group settings-group{% if challenge %} hidden{% endif %}" id="timer-group">
                     <legend class="setting-label">Время на раунд</legend>
                     <div class="segmented-control">
                         <input type="radio" name="round-time" id="timer-60" value="60"{% if game.time_limit == 60 %} checked{% endif %}>
@@ -154,7 +190,7 @@
                     </div>
                 </fieldset>
 
-                <div class="input-group settings-group movement-group" id="move-group">
+                <div class="input-group settings-group movement-group{% if challenge %} hidden{% endif %}" id="move-group">
                     <label class="move-setting" for="movement-toggle">
                         <input type="checkbox" id="movement-toggle" role="switch"{% if not game.no_move %} checked{% endif %}
                                aria-labelledby="movement-title"
@@ -200,8 +236,18 @@
                         <span id="start-label">{{ 'Новая игра' if game else 'Начать игру' }}</span>
                     </button>
                 </div>
-                <button id="daily-btn" class="btn btn-secondary">🗓 Вызов дня</button>
-                <small class="daily-hint hidden" id="daily-hint"></small>
+                <button id="daily-btn" class="btn btn-secondary" aria-describedby="launch-note">
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                         stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="3" y="5" width="18" height="16" rx="3"/>
+                        <path d="M7.5 3v4m9-4v4M3 10h18m-12 5 2 2 4-4"/>
+                    </svg>
+                    <span id="daily-label">Вызов дня</span>
+                </button>
+                <div id="launch-note">
+                    <small id="daily-hint">Пять панорам, одна попытка в день</small>
+                    <small class="api-warning hidden" role="alert"></small>
+                </div>
                 <button id="show-leaderboard-btn" class="btn btn-secondary">Таблица лидеров</button>
                 <p class="start-feedback">
                     Есть идея, вопрос или что-то не работает?
@@ -229,8 +275,17 @@
         </div>
     </dialog>
 
-    <!-- Отдельный экран выбора административного района. Геометрия приходит
-         из локального canonical GeoJSON; список остаётся доступным fallback. -->
+    <dialog id="panorama-dialog" aria-labelledby="panorama-dialog-title" aria-describedby="panorama-dialog-detail">
+        <form method="dialog" class="recovery-card">
+            <img src="{{ logo_url }}" alt="" width="1551" height="1438" class="page-logo">
+            <h2 id="panorama-dialog-title">Панорамы Яндекса сейчас недоступны</h2>
+            <p id="panorama-dialog-detail"></p>
+            <button type="submit" class="btn btn-primary" value="retry" autofocus>Повторить загрузку</button>
+            <button type="submit" class="btn btn-secondary" value="back">К настройкам</button>
+        </form>
+    </dialog>
+
+    <!-- Карта и список районов работают независимо друг от друга. -->
     <div id="district-screen" class="screen">
         <main class="district-layout">
             <section class="district-card" aria-labelledby="district-screen-title">
@@ -252,7 +307,7 @@
                     <div class="district-map-loading" id="district-map-loading"
                          role="status">Загружаем карту районов…</div>
                     <svg id="district-map" class="district-map hidden"
-                         viewBox="0 0 1000 680" role="radiogroup"
+                         role="radiogroup"
                          aria-label="Карта административных районов Санкт-Петербурга"></svg>
                     <p class="district-map-error hidden" id="district-map-error" role="alert">
                         Карту районов открыть не удалось. Выберите район из списка ниже.
@@ -293,7 +348,7 @@
             <div class="location-container">
                 <div id="panorama-player"></div>
                 <div class="photo-overlay" id="photo-overlay">
-                    <img src="{{ url_for('static', filename='img/logo-mark.svg') }}" alt="" class="overlay-logo">
+                    <img src="{{ logo_url }}" alt="" class="overlay-logo">
                     <span>Загрузка…</span>
                     <div id="photo-overlay-actions" class="photo-overlay-actions hidden">
                         <button type="button" id="retry-panorama-btn" class="btn btn-primary hidden">Повторить загрузку</button>
@@ -329,7 +384,7 @@
             <!-- Плашки поверх панорамы -->
             <div class="hud-top">
                 <div class="hud-brand">
-                    <img src="{{ url_for('static', filename='img/logo-mark.svg') }}" alt="">
+                    <img src="{{ logo_url }}" alt="">
                     <span>Петербургский следопыт</span>
                     {% if halloween %}<span class="chase-only">Ночь Медного всадника</span>{% endif %}
                 </div>
@@ -409,7 +464,7 @@
     <div id="final-screen" class="screen">
         <main class="page-layout">
             <div class="page-card final-content">
-                <img class="page-logo" src="{{ url_for('static', filename='img/logo-mark.svg') }}" alt="">
+                <img class="page-logo" src="{{ logo_url }}" width="1551" height="1438" alt="">
                 <h2>Игра окончена!</h2>
 
                 <div class="final-score">
@@ -515,11 +570,7 @@
     {% endif %}
 
     <!-- Всплывающее уведомление (копирование ссылки-вызова и т.п.) -->
-    <div id="toast" class="toast hidden"></div>
+    <div id="toast" class="toast hidden" role="status" aria-atomic="true"></div>
 
-    <!-- Яндекс.Карты загружается в head; наш код — ES-модули (main.js — точка входа).
-         Импортируемые модули версионируются не query-параметром, а ревалидацией
-         кэша (SEND_FILE_MAX_AGE_DEFAULT=0 на сервере). -->
-    <script type="module" src="{{ url_for('static', filename='js/main.js') }}?v={{ asset_version }}"></script>
 </body>
 </html>

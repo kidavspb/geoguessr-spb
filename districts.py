@@ -12,10 +12,13 @@ import math
 import random
 from dataclasses import dataclass, field
 from functools import cache
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from shapely import coverage_union_all
+from shapely import (coverage_simplify, coverage_union_all, get_parts, get_rings,
+                     set_precision, total_bounds)
+from shapely.affinity import affine_transform
 from shapely.geometry import MultiPolygon, Point, Polygon, shape
 from shapely.prepared import prep
 
@@ -159,6 +162,38 @@ def load_districts() -> tuple[District, ...]:
 @cache
 def district_map() -> dict[str, District]:
     return {district.id: district for district in load_districts()}
+
+
+def district_svg_paths() -> dict[str, str]:
+    """Контуры для карты выбора. Игровые проверки используют исходные полигоны."""
+    districts = load_districts()
+    shapes = [district.geometry for district in districts]
+    west, south, _, north = total_bounds(shapes)
+    # Локальная проекция: на широте Петербурга градус долготы вдвое короче
+    # градуса широты. Ось Y в SVG направлена вниз. Высота города ≈ 12 200 ед.
+    scale_y = 20_000
+    scale_x = scale_y * math.cos(math.radians((south + north) / 2))
+    transform = [scale_x, 0, 0, -scale_y, -west * scale_x, north * scale_y]
+    projected = [affine_transform(geometry, transform) for geometry in shapes]
+    # Упрощаем все районы вместе, чтобы с обеих сторон общей границы
+    # остались одни и те же вершины, включая мелкие детали при зуме 4.5×.
+    simplified = coverage_simplify(projected, tolerance=1.6)
+    # Округляем сразу всю карту на общей сетке, сохраняя порядок колец.
+    snapped = set_precision(simplified, grid_size=1, mode='pointwise')
+
+    def ring_path(ring):
+        # После первой точки короткие относительные шаги (l) хорошо сжимаются.
+        points = [(int(x), int(y)) for x, y in ring.coords[:-1]]
+        start_x, start_y = points[0]
+        steps = ' '.join(f'{x - prev_x} {y - prev_y}'
+                         for (prev_x, prev_y), (x, y) in pairwise(points))
+        return f'M{start_x} {start_y}l{steps}Z'
+
+    return {
+        district.id: ''.join(ring_path(ring) for part in get_parts(geometry)
+                             for ring in get_rings(part))
+        for district, geometry in zip(districts, snapped, strict=True)
+    }
 
 
 @cache

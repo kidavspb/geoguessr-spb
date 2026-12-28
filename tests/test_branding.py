@@ -67,3 +67,19 @@ def test_index_revalidates_html_and_templates_auto_reload(client, app):
     assert app.config['TEMPLATES_AUTO_RELOAD'] is True
     assert app.jinja_env.auto_reload is True
     assert response.headers['Cache-Control'] == 'no-cache, max-age=0, must-revalidate'
+
+
+def test_optional_font_and_logo_use_versioned_urls(client, app, monkeypatch, tmp_path):
+    page = client.get('/').get_data(as_text=True)
+    logos = re.findall(r'/static/img/logo-mark\.svg\?v=\d+', page)
+    assert logos and len(set(logos)) == 1
+    assert client.get(logos[0]).cache_control.immutable
+
+    monkeypatch.setattr(app, 'static_folder', str(tmp_path))
+    assert 'ALS_SPb.woff2' not in client.get('/').get_data(as_text=True)
+    font = tmp_path / 'fonts' / 'ALS_SPb.woff2'
+    font.parent.mkdir()
+    font.write_bytes(b'local font fixture')
+    url = f'/static/fonts/ALS_SPb.woff2?v={font.stat().st_mtime_ns}'
+    assert url in client.get('/').get_data(as_text=True)
+    assert client.get(url).cache_control.immutable

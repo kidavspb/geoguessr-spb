@@ -1,4 +1,5 @@
 """GeoGuessr СПб: конфигурация Flask, миграции и HTTP API."""
+import gzip
 import hmac
 import logging
 import os
@@ -7,6 +8,7 @@ import sqlite3
 import time
 import unicodedata
 from datetime import timedelta, timezone
+from functools import cache
 
 from flask import (Flask, g, render_template, jsonify, request, session,
                    send_file, send_from_directory, url_for)
@@ -40,7 +42,7 @@ from stats import difficulty_percentile
 from halloween import halloween_active
 from districts import (
     DISTRICTS_GEOJSON_PATH, DISTRICT_IDS, DISTRICT_NAMES, DistrictDataError, district_map,
-    district_name, is_valid_district_id, point_in_city, point_in_district,
+    district_name, district_svg_paths, is_valid_district_id, point_in_city, point_in_district,
 )
 
 # Загружаем переменные окружения из .env
@@ -670,7 +672,8 @@ def inject_asset_version():
     """
     version = 0
     important_assets = (
-        'css/style.css', 'js/main.js', 'js/districts.js',
+        'css/style.css', 'css/halloween.css', 'img/logo-mark.svg',
+        'js/main.js', 'js/districts.js',
         'js/panorama.js', 'js/maps.js',
         'js/api.js', 'js/state.js', 'js/utils.js', 'js/sdk.js', 'js/resume.js',
         'js/halloween.js', 'js/halloween-sound.js',
@@ -690,7 +693,15 @@ def inject_asset_version():
             version = max(version, os.stat(path).st_mtime_ns)
         except OSError:
             pass
-    return {'asset_version': version}
+    # Шрифт устанавливают отдельно. В чистом checkout сразу используем
+    # системный, а при обновлении JS не заставляем заново скачивать шрифт.
+    font = 'fonts/ALS_SPb.woff2'
+    try:
+        font_version = os.stat(os.path.join(app.static_folder, font)).st_mtime_ns
+        font_url = url_for('static', filename=font, v=font_version)
+    except OSError:
+        font_url = None
+    return {'asset_version': version, 'accent_font_url': font_url}
 
 
 def favicon_asset(filename):
@@ -726,6 +737,7 @@ def index():
     og_description = ('Тебя высаживают в случайной точке Петербурга — осмотрись '
                       'на панораме и угадай на карте, где ты.')
 
+    challenge = None
     token = (request.args.get('challenge') or '').strip()
     if token:
         source = GameSession.query.filter(
@@ -733,6 +745,7 @@ def index():
             GameSession.completed_at.isnot(None),
         ).first()
         if source is not None:
+            challenge = _challenge_summary(source)
             og_title = (f'{source.player_name} набрал {source.total_score} очков '
                         f'в «Петербургском следопыте»')
             og_description = 'Тебе достанутся те же 5 панорам. Сможешь точнее?'
@@ -749,6 +762,7 @@ def index():
                            resume_url=url_for('resume_game'),
                            metrika_id=METRIKA_ID,
                            halloween=halloween_active(HALLOWEEN_MODE),
+                           challenge=challenge,
                            og_title=og_title,
                            og_description=og_description,
                            **resume)
@@ -794,7 +808,7 @@ def apple_touch_icon():
 
 @app.route('/api/districts/geometry', methods=['GET'])
 def district_geometry():
-    """Локальная GeoJSON-геометрия районов для SVG-selector.
+    """Полная локальная GeoJSON-геометрия районов.
 
     Перед отдачей прогоняем тот же loader, что использует backend-логика.
     ``send_file`` даёт ETag/Last-Modified и условные 304 без runtime GIS API.
@@ -816,6 +830,33 @@ def district_geometry():
     response.cache_control.public = True
     response.cache_control.no_cache = True
     return response
+
+
+@cache
+def _district_map_bodies():
+    """Подготовить обе версии карты один раз на worker при первом обращении."""
+    body = app.json.dumps(district_svg_paths(), separators=(',', ':')).encode()
+    return body, gzip.compress(body, compresslevel=6, mtime=0)
+
+
+@app.get('/api/districts/map')
+def district_picker_map():
+    """Готовые SVG-контуры без координат WGS84 и метаданных GeoJSON."""
+    try:
+        plain, compressed = _district_map_bodies()
+    except DistrictDataError:
+        app.logger.exception('Невалидная геометрия карты районов')
+        return jsonify({'error': 'Карта районов временно недоступна'}), 503
+
+    use_gzip = request.accept_encodings['gzip'] > 0
+    response = app.response_class(compressed if use_gzip else plain, mimetype='application/json')
+    if use_gzip:
+        response.headers['Content-Encoding'] = 'gzip'
+    response.vary.add('Accept-Encoding')
+    response.cache_control.public = True
+    response.cache_control.no_cache = True
+    response.add_etag()
+    return response.make_conditional(request)
 
 
 # --------------------------------------------------------------------------
@@ -1562,6 +1603,18 @@ def daily_leaderboard():
     })
 
 
+def _challenge_summary(source):
+    """Публичные данные вызова для HTML и API без точек и доступа к игре."""
+    return {
+        'player_name': source.player_name,
+        'total_score': source.total_score,
+        'time_limit': source.time_limit,
+        'no_move': bool(source.no_move),
+        'total_rounds': ROUNDS_PER_GAME,
+        **_territory_payload(source.difficulty, source.district_id),
+    }
+
+
 @app.route('/api/challenge/<token>', methods=['GET'])
 @limiter.limit('30 per minute')
 def challenge_info(token):
@@ -1572,16 +1625,7 @@ def challenge_info(token):
     ).first()
     if source is None:
         return jsonify({'error': 'Челлендж не найден'}), 404
-
-    payload = {
-        'player_name': source.player_name,
-        'total_score': source.total_score,
-        'time_limit': source.time_limit,
-        'no_move': bool(source.no_move),
-        'total_rounds': ROUNDS_PER_GAME,
-    }
-    payload.update(_territory_payload(source.difficulty, source.district_id))
-    return jsonify(payload)
+    return jsonify(_challenge_summary(source))
 
 
 @app.route('/api/player/stats', methods=['GET'])

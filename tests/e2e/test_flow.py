@@ -830,7 +830,7 @@ def test_district_picker_map_state_keyboard_and_standard_mode(page, server):
 
 def test_district_picker_list_fallback_when_geometry_fails(page, server):
     """Локальная карта может сломаться отдельно, но район всё ещё выбирается."""
-    page.route('**/api/districts/geometry', lambda route: route.fulfill(
+    page.route('**/api/districts/map', lambda route: route.fulfill(
         status=500, content_type='application/json', body='{"error":"broken"}'))
     page.goto(server)
     page.locator('#district-picker-btn').click()

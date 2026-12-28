@@ -1,8 +1,12 @@
 import json
+import math
 from pathlib import Path
 
-from shapely import coverage_is_valid
-from shapely.geometry import Point, shape
+from shapely import coverage_is_valid, get_parts, total_bounds
+from shapely.affinity import affine_transform
+from shapely.geometry import MultiPolygon, Point, Polygon, shape
+
+from districts import district_svg_paths, load_districts
 
 
 DATA_PATH = Path(__file__).resolve().parents[1] / 'data' / 'spb_districts.geojson'
@@ -113,6 +117,48 @@ def test_known_landmarks_resolve_to_expected_districts():
             if geometry.covers(point)
         ]
         assert matches == [expected_id], label
+
+
+def test_picker_paths_preserve_islands_holes_shared_edges_and_landmarks():
+    """Проверяем именно округлённые SVG-контуры, которые получит браузер."""
+    paths = district_svg_paths()
+    assert set(paths) == set(EXPECTED_DISTRICTS)
+    districts = load_districts()
+    west, south, _, north = total_bounds([d.geometry for d in districts])
+    scale_y = 20_000
+    scale_x = scale_y * math.cos(math.radians((north + south) / 2))
+    transform = [scale_x, 0, 0, -scale_y, -west * scale_x, north * scale_y]
+    projected = {}
+    for district in districts:
+        rings = []
+        for path in paths[district.id].removesuffix('Z').split('Z'):
+            start, steps = path.removeprefix('M').split('l')
+            x, y = map(int, start.split())
+            ring = [(x, y)]
+            numbers = list(map(int, steps.split()))
+            for dx, dy in zip(numbers[::2], numbers[1::2], strict=True):
+                x, y = x + dx, y + dy
+                ring.append((x, y))
+            rings.append(ring)
+        parts = []
+        for polygon in get_parts(district.geometry):
+            exterior = rings.pop(0)
+            holes = [rings.pop(0) for _ in polygon.interiors]
+            parts.append(Polygon(exterior, holes))
+        assert not rings
+        result = MultiPolygon(parts)
+        assert result.is_valid
+        # Даже при максимальном увеличении на холсте высотой 420 px
+        # упрощение должно оставаться в пределах пикселя.
+        original = affine_transform(district.geometry, transform)
+        pixel_scale = 420 * 4.5 / ((north - south) * scale_y)
+        assert result.hausdorff_distance(original) * pixel_scale < 1
+        projected[district.id] = result
+    assert coverage_is_valid(list(projected.values()))
+
+    for label, (lat, lon, expected_id) in CONTROL_POINTS.items():
+        point = Point((lon - west) * scale_x, (north - lat) * scale_y)
+        assert projected[expected_id].contains(point), label
 
 
 def test_canonical_geojson_payload_stays_bounded():

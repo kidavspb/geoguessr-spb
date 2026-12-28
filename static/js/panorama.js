@@ -462,14 +462,16 @@ export async function loadPanorama(location, preloadTask = null) {
 
     let prepared;
     if (preloadTask && preloadTask.roundId === location.round_id) {
-        prepared = preloadTask.prepared || await preloadTask.promise;
+        const cached = preloadTask.prepared;
+        prepared = cached || await preloadTask.promise;
+        if (loadId !== state.roundLoadId) return { ok: false, status: 'cancelled' };
         // Задача потреблена, но уже начатые Image-запросы не прерываем: Player
         // переиспользует их или получит тайлы из HTTP-кэша.
         state.preloaded = null;
-        // Фоновая сеть могла кратко пропасть именно во время экрана
-        // результата. Видимый переход получает свежую попытку на той же
-        // версии точки, а идемпотентный skip не перескочит лишний раз.
-        if (prepared && !prepared.ok && prepared.status === 'network_error') {
+        // Связь могла восстановиться к моменту клика. Повторяем на той же
+        // версии точки. Для SDK повторяем только уже известную ошибку,
+        // чтобы не удвоить таймаут игроку, который и так ждал загрузки.
+        if (prepared?.status === 'network_error' || cached?.status === 'sdk_unavailable') {
             prepared = await prepareRound(prepared.location || location);
         }
     } else {

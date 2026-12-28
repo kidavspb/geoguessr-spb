@@ -226,14 +226,26 @@ def test_saved_marker_and_failed_submission_survive_reload(page, server):
     page.route('**/api/game/guess', interrupted)
     page.locator('#guess-btn').click()
     expect(page.locator('#retry-guess-btn')).to_be_visible(timeout=10000)
+    # Отправка уже выбранного ответа не требует доступа к панорамам.
+    page.route('**/api-maps.yandex.ru/2.1/**', lambda route: route.abort())
     page.reload()
+    expect(page.locator('.api-warning')).to_contain_text('Панорамы Яндекса')
     page.unroute('**/api/game/guess')
     with page.expect_request('**/api/game/guess') as request:
         page.locator('#resume-btn').click()
     assert request.value.post_data_json == sent[0] == sent[1]
     _result(page)
+    # Сбой фоновой подготовки не должен пережить восстановление связи.
+    state = page.evaluate_handle("async () => (await import('/static/js/state.js')).state")
+    try:
+        page.wait_for_function("s => s.preloaded?.prepared?.status === 'sdk_unavailable'", arg=state)
+    finally:
+        state.dispose()
+    page.unroute('**/api-maps.yandex.ru/2.1/**')
     page.locator('#next-round-btn').click()
     _wait_round(page, 2)
+    expect(page.locator('.api-warning')).to_have_class(re.compile('hidden'))
+    assert page.evaluate('window.__ymapsStats.locateCalls') == 1
     expect(page.locator('#guess-btn')).to_be_disabled()
     assert page.evaluate(read_marker) is None
     _answer(page)
@@ -263,7 +275,10 @@ def test_lost_last_result_after_new_tab_can_be_reopened(page, server):
     b.goto(server)
     b.locator('#start-btn').click()
     _wait_round(b)
+    # Завершённую партию можно открыть и при недоступности панорам.
+    page.route('**/api-maps.yandex.ru/2.1/**', lambda route: route.abort())
     page.reload()
+    expect(page.locator('.api-warning')).to_contain_text('Панорамы Яндекса')
     expect(page.locator('#resume-btn')).to_have_text('Посмотреть результаты')
     page.locator('#resume-btn').click()
     expect(page.locator('#rounds-summary .round-item')).to_have_count(5)

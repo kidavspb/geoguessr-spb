@@ -1,5 +1,7 @@
 """Backend/API integration административных районов."""
 
+import gzip
+
 import pytest
 
 
@@ -49,6 +51,28 @@ def test_district_geometry_route_is_local_and_conditionally_cached(client):
         'If-None-Match': response.headers['ETag'],
     })
     assert cached.status_code == 304
+
+
+def test_picker_map_is_compressed_and_revalidates_per_encoding(client):
+    url = '/api/districts/map'
+    plain = client.get(url, headers={'Accept-Encoding': 'gzip;q=0'})
+    assert plain.status_code == 200 and plain.is_json
+    assert 'Content-Encoding' not in plain.headers
+    assert len(plain.data) < 70_000
+    assert 'Accept-Encoding' in plain.vary
+    assert plain.cache_control.no_cache
+
+    headers = {'Accept-Encoding': 'gzip', 'If-None-Match': plain.headers['ETag']}
+    packed = client.get(url, headers=headers)
+    assert packed.status_code == 200
+    assert packed.headers['Content-Encoding'] == 'gzip'
+    assert 'Accept-Encoding' in packed.vary
+    assert len(packed.data) < 30_000
+    assert gzip.decompress(packed.data) == plain.data
+    headers['If-None-Match'] = packed.headers['ETag']
+    cached = client.get(url, headers=headers)
+    assert cached.status_code == 304
+    assert 'Accept-Encoding' in cached.vary
 
 
 def test_start_accepts_valid_district_and_generates_all_rounds_inside(client, app_module):
