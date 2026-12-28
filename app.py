@@ -639,7 +639,8 @@ def _select_tab_game():
 @app.after_request
 def _report_request_timing(response):
     """Отделить медленный сервер от медленного SDK/тайлов в диагностике."""
-    if request.path.startswith('/api/game/') or (request.endpoint == 'index' and session.get('game_id')):
+    if (request.path.startswith('/api/game/') or request.endpoint == 'daily_info'
+            or (request.endpoint == 'index' and session.get('game_id'))):
         # Результаты, координаты текущего раунда и доступ вкладки приватны.
         response.headers['Cache-Control'] = 'private, no-store'
     elif request.path.startswith('/static/') and request.args.get('v'):
@@ -760,6 +761,7 @@ def index():
     return render_template('index.html',
                            yandex_api_key=YANDEX_MAPS_API_KEY,
                            resume_url=url_for('resume_game'),
+                           daily_date=today_msk(),
                            metrika_id=METRIKA_ID,
                            halloween=halloween_active(HALLOWEEN_MODE),
                            challenge=challenge,
@@ -1574,7 +1576,14 @@ def daily_info():
     previous = session.get('daily_game')
     if previous and previous.get('date') == date.isoformat():
         prev_game = db.session.get(GameSession, previous.get('game_id'))
-        if prev_game is not None and prev_game.completed_at is not None:
+        if prev_game is not None and prev_game.completed_at is None:
+            # Вкладка может хранить обычную игру или вчерашний вызов.
+            # ID нужен для сравнения с предложением «Продолжить».
+            payload['game_id'] = prev_game.id
+            # current_round в БД — число уже принятых ответов.
+            payload['current_round'] = (prev_game.current_round or 0) + 1
+            payload['total_rounds'] = ROUNDS_PER_GAME
+        elif prev_game is not None:
             payload['played'] = True
             payload['your_score'] = prev_game.total_score
             payload['daily_unranked'] = prev_game.daily_unranked

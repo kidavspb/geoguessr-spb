@@ -237,8 +237,9 @@ h1, h2 {
     color: var(--cream);
 }
 
-/* Единый ритм кнопок стартового экрана */
-#start-screen .btn {
+.start-actions .btn {
+    height: 48px;
+    padding-block: 0;
     margin-bottom: 0.65rem;
 }
 
@@ -247,7 +248,8 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
     color: #12351c;
 }
 
-/* При медленном запуске надпись занимает место исходного содержимого кнопки. */
+/* При медленном запуске сохраняем геометрию кнопок, у вызова меняем
+   только правую подпись. Обычная загрузка статистики сюда не относится. */
 #start-screen .btn[aria-busy="true"] {
     position: relative;
     cursor: progress;
@@ -257,16 +259,24 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
     color: var(--navy);
 }
 
-#start-screen .btn[aria-busy="true"] > * {
+.start-actions .btn[aria-busy="true"] > * {
     opacity: 0;
 }
 
-#start-screen .btn[aria-busy="true"]::after {
-    content: 'Загрузка…';
+.start-actions .btn[aria-busy="true"]::after {
     position: absolute;
     inset: 0;
     display: grid;
     place-items: center;
+}
+
+#daily-btn[aria-busy="true"] .daily-status > * {
+    display: none;
+}
+
+.start-actions .btn[aria-busy="true"]::after,
+#daily-btn[aria-busy="true"] .daily-status::after {
+    content: 'Загрузка…';
 }
 
 /* Начало и продолжение занимают одну строку и при проверке партии. */
@@ -293,7 +303,6 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
     justify-content: center;
     gap: 6px;
     min-width: 0;
-    height: 3rem;
     padding: 0 2px;
     border-radius: 7px 1.5rem 1.5rem 7px;
     font-size: clamp(0.875rem, 4.35vw, 1.05rem);
@@ -332,7 +341,7 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
     --round-future: rgba(20, 62, 34, 0.24);
 }
 
-.start-actions .btn:focus-visible {
+#start-screen .btn:focus-visible {
     outline: 2px solid var(--cream);
     outline-offset: 2px;
 }
@@ -341,9 +350,21 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
     .start-actions.is-split .btn:hover:not(:disabled) {
         filter: brightness(1.05);
     }
+
+    #daily-btn:hover:not(:disabled) {
+        background-color: rgba(255, 255, 255, 0.08);
+        border-color: rgba(253, 250, 228, 0.54);
+    }
+
+    #show-leaderboard-btn:hover {
+        color: var(--cream);
+        background-color: rgba(255, 255, 255, 0.05);
+    }
 }
 
-.start-actions.is-split .btn:active:not(:disabled) {
+.start-actions.is-split .btn:active:not(:disabled),
+#daily-btn:active:not(:disabled),
+#show-leaderboard-btn:active {
     filter: brightness(0.94);
 }
 
@@ -387,6 +408,125 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
     }
 }
 
+/* Вызов дня и таблица лидеров на стартовом экране */
+#daily-btn,
+#show-leaderboard-btn {
+    width: 100%;
+    transition: background-color 0.16s, border-color 0.16s, color 0.16s, filter 0.15s;
+}
+
+#daily-btn {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 52px;
+    padding: 0 24px;
+    border: 2px solid rgba(253, 250, 228, 0.34);
+    background: rgba(255, 255, 255, 0.043);
+    color: var(--cream);
+    white-space: nowrap;
+}
+
+.daily-calendar {
+    display: inline-flex;
+    position: relative;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 23px;
+    height: 22px;
+    padding-top: 5px;
+    border-radius: 5px;
+    color: var(--navy);
+    background: linear-gradient(#ff6e54, #f64d3c 5px, var(--cream) 5px);
+    font-size: 13px;
+    font-weight: 750;
+    line-height: 17px;
+    letter-spacing: -0.35px;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 1px 0 #b6adc0, 0 2px 3px rgba(12, 9, 50, 0.2);
+}
+
+.daily-calendar::before,
+.daily-calendar::after {
+    content: '';
+    position: absolute;
+    top: -1.5px;
+    width: 2px;
+    height: 4px;
+    border-radius: 1.5px;
+    background: #fff9e9;
+    box-shadow: 0 0.5px 1px rgba(144, 44, 41, 0.7);
+}
+
+.daily-calendar::before { left: 5px; }
+.daily-calendar::after { right: 5px; }
+
+.daily-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+    color: #d6d2e1;
+    font-size: 0.875rem;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+}
+
+.daily-status.is-complete {
+    color: #b0ea86;
+}
+
+.daily-status:not(.is-complete) .daily-check,
+.daily-status:not(.in-progress) .daily-play {
+    display: none;
+}
+
+@media (max-width: 440px) {
+    #daily-btn {
+        padding-inline: 22px;
+        gap: 11px;
+        font-size: 1rem;
+    }
+}
+
+@media (max-width: 370px) {
+    #daily-btn {
+        padding-inline: 20px;
+        gap: 10px;
+        font-size: 0.9375rem;
+    }
+
+    .daily-status {
+        font-size: 0.8125rem;
+    }
+}
+
+#show-leaderboard-btn {
+    display: block;
+    margin-top: 0.375rem;
+    min-height: 44px;
+    padding: 0.5rem;
+    background: transparent;
+    color: #d6d2e1;
+    font-size: 0.9375rem;
+    font-weight: 500;
+}
+
+/* Предупреждение Яндекса помещается в отступ перед обратной связью. */
+#launch-note {
+    display: block;
+    color: var(--yellow);
+    font-size: 0.8rem;
+    font-weight: 500;
+    line-height: 1.25rem;
+    text-wrap: balance;
+}
+
+#launch-note:not(.hidden) + .start-feedback {
+    margin-top: 0.25rem;
+}
+
 .start-logo-wrap {
     position: relative;
     display: inline-block;
@@ -424,7 +564,7 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
 }
 
 .start-feedback {
-    margin-top: 1rem;
+    margin-top: 1.5rem;
     color: rgba(253, 250, 228, 0.7);
     font-size: 0.85rem;
     line-height: 1.5;
@@ -2354,33 +2494,6 @@ dialog .recovery-card h2 {
     box-sizing: content-box;
 }
 
-
-/* Календарь одинаков во всех системах, включая браузеры без цветных эмодзи. */
-#start-screen #daily-btn {
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    gap: 0.45rem;
-    margin-bottom: 0.3rem;
-}
-
-/* Краткая сводка или состояние Яндекса занимает одну строку под кнопками. */
-#launch-note {
-    margin-bottom: 0.75rem;
-}
-
-#launch-note small {
-    display: block;
-    color: rgba(253, 250, 228, 0.7);
-    font-size: 0.8rem;
-    line-height: 1.45;
-    text-wrap: balance;
-}
-
-#launch-note .api-warning {
-    color: var(--yellow);
-    font-weight: 600;
-}
 
 /* ===== Топ вызова дня на финальном экране ===== */
 .daily-top {

@@ -308,14 +308,8 @@ html.theme-chase #district-confirm-btn:not(:disabled) {
     }
 }
 
-#start-screen.is-chase #daily-btn:disabled,
-#start-screen.is-chase #daily-hint {
+#start-screen.is-chase #daily-btn:disabled {
     opacity: 0.4;
-}
-
-#start-screen.is-chase #daily-btn:disabled:hover {
-    border-color: rgba(253, 250, 228, 0.3);
-    color: rgba(253, 250, 228, 0.8);
 }
 
 #start-screen.is-chase #timer-unlimited + label {

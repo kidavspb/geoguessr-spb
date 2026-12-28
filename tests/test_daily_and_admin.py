@@ -60,6 +60,30 @@ def test_daily_unfinished_game_resumes(client):
     assert client.get('/api/game/location').get_json()['round'] == 2
 
 
+def test_daily_progress_is_independent_of_active_game(client, app_module, monkeypatch):
+    today = app_module.today_msk()
+    daily = client.post('/api/game/start', json={'daily': True}).get_json()
+    assert client.get('/api/daily').get_json()['current_round'] == 1
+    _finish_game(client, rounds=2)
+    ordinary = client.post('/api/game/start', json={}).get_json()
+
+    response = client.get('/api/daily')
+    assert response.cache_control.private and response.cache_control.no_store
+    info = response.get_json()
+    assert info == {
+        'date': today.isoformat(), 'players_today': 0, 'played': False, 'your_score': None,
+        'game_id': daily['game_id'], 'current_round': 3, 'total_rounds': daily['total_rounds'],
+    }
+    assert client.get('/api/game/resume').get_json()['game_id'] == ordinary['game_id']
+
+    tomorrow = today + timedelta(days=1)
+    monkeypatch.setattr(app_module, 'today_msk', lambda: tomorrow)
+    assert client.get('/api/daily').get_json() == {
+        'date': tomorrow.isoformat(), 'players_today': 0, 'played': False, 'your_score': None,
+    }
+    assert f'datetime="{tomorrow}" aria-hidden="true">{tomorrow.day}</time>' in client.get('/').text
+
+
 def test_daily_info_and_leaderboard(client, app):
     info = client.get('/api/daily').get_json()
     assert info['played'] is False
@@ -72,6 +96,7 @@ def test_daily_info_and_leaderboard(client, app):
     assert info['played'] is True
     assert info['your_score'] == 25000
     assert info['players_today'] == 1
+    assert 'current_round' not in info
 
     board = client.get('/api/daily/leaderboard').get_json()
     assert board['leaderboard'][0]['player_name'] == 'Чемпион дня'

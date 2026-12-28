@@ -301,6 +301,67 @@ def test_session_storage_disabled_can_resume_from_cookie(page, server):
     _wait_round(page, 2)
 
 
+def test_daily_button_resumes_same_round_once_without_confirmation(page, server):
+    page.goto(server)
+    page.locator('#daily-btn').click()
+    for number in (1, 2):
+        _wait_round(page, number)
+        _answer(page)
+        _result(page)
+        page.locator('#next-round-btn').click()
+    _wait_round(page, 3)
+    page.reload()
+    button = page.locator('#daily-btn')
+    expect(button).to_have_accessible_name('Вызов дня Раунд 3 из 5')
+    expect(button.locator('.daily-play')).to_be_visible()
+    expect(page.locator('#resume-round')).to_have_text('Раунд 3 из 5')
+    starts = []
+    page.on('request', lambda r: starts.append(r) if r.url.endswith('/api/game/start') else None)
+    button.evaluate('button => { button.click(); button.click() }')
+    _wait_round(page, 3)
+    assert len(starts) == 1 and starts[0].post_data_json['daily']
+    expect(page.locator('#new-game-dialog')).to_be_hidden()
+
+
+def test_completed_daily_opens_board_and_preserves_ordinary_game(page, server):
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+    daily = []
+    starts = []
+    page.route('**/api/daily', lambda route: daily.append(route))
+    page.on('request', lambda r: starts.append(r) if r.url.endswith('/api/game/start') else None)
+    with page.expect_request('**/api/daily'):
+        page.reload()
+    daily[0].fulfill(json={'played': False, 'current_round': 3, 'total_rounds': 5})
+    expect(page.locator('#daily-status')).to_have_text('Раунд 3 из 5')
+    page.locator('label[for=timer-60]').click()
+    expect(page.locator('#resume-game')).to_have_class(re.compile('prefer-new'))
+    saved = page.evaluate("sessionStorage.getItem('spb-game')")
+    # В другой вкладке доиграли вызов. Клик до обновления сводки не должен
+    # вызвать диалог замены обычной игры.
+    with page.expect_request('**/api/daily'):
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.locator('#daily-btn').click()
+    expect(page.locator('#new-game-dialog')).to_be_hidden()
+    daily[1].fulfill(json={'played': True, 'your_score': 18420, 'players_today': 42})
+    period = page.locator('.lb-period-btn[data-period="daily"]')
+    expect(period).to_be_visible()
+    expect(period).to_have_attribute('aria-pressed', 'true')
+    page.locator('#back-btn').click()
+    expect(page.locator('#daily-btn')).to_have_accessible_name('Вызов дня 18 420 очков')
+    expect(page.locator('#resume-game')).to_have_class(re.compile('prefer-new'))
+    page.locator('.daily-check').click()
+    expect(period).to_be_visible()
+    page.locator('#back-btn').click()
+    assert page.evaluate("sessionStorage.getItem('spb-game')") == saved
+    page.locator('#resume-btn').click()
+    _wait_round(page, 2)
+    assert not starts
+
+
 def test_daily_replacement_after_show_explains_unranked_game(page, server):
     page.goto(server)
     with page.expect_response('**/api/game/ready'):
@@ -326,10 +387,20 @@ def test_daily_replacement_after_show_explains_unranked_game(page, server):
         expect(other.locator('#final-unranked')).to_be_visible()
         expect(other.locator('#rounds-summary .round-item')).to_have_count(5)
         other.locator('#home-btn').click()
-        expect(other.locator('#daily-hint')).to_contain_text('вне зачёта')
+        expect(other.locator('#daily-status')).to_have_text('Вне зачёта')
+        score = int(other.locator('#final-score').text_content())
+        starts = []
+        other.on('request', lambda r: starts.append(r) if r.url.endswith('/api/game/start') else None)
         other.locator('#daily-btn').click()
+        notice = other.locator('#lb-unranked')
+        expect(notice).to_be_visible()
+        expect(notice).to_contain_text('Одна из панорам отличалась от общего набора')
+        assert str(score) in ''.join(notice.inner_text().split())
         expect(other.locator('#leaderboard-table')).to_have_attribute('aria-busy', 'false')
         expect(other.locator('#leaderboard-table')).not_to_contain_text('Вне зачёта')
+        other.locator('[data-period="all"]').click()
+        expect(notice).to_be_hidden()
+        assert not starts
 
 
 def test_challenge_with_replacement_does_not_declare_a_winner(page, server):

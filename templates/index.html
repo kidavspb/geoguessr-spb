@@ -214,7 +214,7 @@
                     <button type="button" id="resume-btn" class="btn{% if not game %} hidden{% endif %}"
                             {% if game %}aria-describedby="resume-round"{% endif %}>
                         <svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true">
-                            <path d="M4 3.9a1.8 1.8 0 0 1 2.73-1.54l10.1 6.1a1.8 1.8 0 0 1 0 3.08l-10.1 6.1A1.8 1.8 0 0 1 4 16.1Z"/>
+                            <path id="play-icon" d="M4 3.9a1.8 1.8 0 0 1 2.73-1.54l10.1 6.1a1.8 1.8 0 0 1 0 3.08l-10.1 6.1A1.8 1.8 0 0 1 4 16.1Z"/>
                         </svg>
                         <span>
                             <span id="resume-label">Продолжить</span>
@@ -236,19 +236,23 @@
                         <span id="start-label">{{ 'Новая игра' if game else 'Начать игру' }}</span>
                     </button>
                 </div>
-                <button id="daily-btn" class="btn btn-secondary" aria-describedby="launch-note">
-                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                         stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <rect x="3" y="5" width="18" height="16" rx="3"/>
-                        <path d="M7.5 3v4m9-4v4M3 10h18m-12 5 2 2 4-4"/>
-                    </svg>
+                <button id="daily-btn" type="button" class="btn" aria-describedby="launch-note"
+                        {% if session.get('daily_game', {}).get('date') == daily_date.isoformat() %}data-attempt{% endif %}>
+                    <time class="daily-calendar" datetime="{{ daily_date }}" aria-hidden="true">{{ daily_date.day }}</time>
                     <span id="daily-label">Вызов дня</span>
+                    <span class="daily-status">
+                        <svg class="daily-play" width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                            <use href="#play-icon"/>
+                        </svg>
+                        <svg class="daily-check" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+                             stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="m2.5 8 3.6 3.6 7.4-7.4"/>
+                        </svg>
+                        <span id="daily-status"></span>
+                    </span>
                 </button>
-                <div id="launch-note">
-                    <small id="daily-hint">Пять панорам, одна попытка в день</small>
-                    <small class="api-warning hidden" role="alert"></small>
-                </div>
-                <button id="show-leaderboard-btn" class="btn btn-secondary">Таблица лидеров</button>
+                <button id="show-leaderboard-btn" type="button" class="btn">Таблица лидеров</button>
+                <small id="launch-note" class="api-warning hidden" role="alert"></small>
                 <p class="start-feedback">
                     Есть идея, вопрос или что-то не работает?
                     <a href="https://vk.me/geoguessr_spb_ru" target="_blank" rel="noopener noreferrer">Напиши нам в ВК</a>
@@ -475,7 +479,8 @@
 
                 <!-- Сравнение с автором челленджа (если играли по ссылке-вызову) -->
                 <div id="challenge-compare" class="challenge-compare hidden"></div>
-                <p id="final-unranked" class="unranked-notice hidden">Одна из панорам отличалась от общего набора. Твой результат сохранён вне дневного зачёта.</p>
+                {% set unranked_reason = 'Одна из панорам отличалась от общего набора. Твой результат сохранён вне дневного зачёта.' %}
+                <p id="final-unranked" class="unranked-notice hidden">{{ unranked_reason }}</p>
 
                 <!-- Топ сегодняшнего вызова дня (если игра была daily) -->
                 <div id="daily-top" class="daily-top hidden"></div>
@@ -529,6 +534,9 @@
                     </select>
                 </div>
 
+                <p id="lb-unranked" class="unranked-notice hidden">
+                    <strong></strong> {{ unranked_reason }}
+                </p>
                 <div id="leaderboard-table" class="leaderboard-table" aria-live="polite" aria-busy="false">
                     <!-- Таблица будет добавлена динамически -->
                 </div>

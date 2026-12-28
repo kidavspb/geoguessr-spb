@@ -30,10 +30,14 @@ const TERRITORY_NAMES = ['Центр', 'Средняя', 'Весь город'];
 const startActions = document.getElementById('resume-game');
 const newGameDialog = document.getElementById('new-game-dialog');
 const panoramaDialog = document.getElementById('panorama-dialog');
-const defaultDailyHint = document.getElementById('daily-hint').textContent;
+const dailyButton = document.getElementById('daily-btn');
+const dailyCalendar = dailyButton.querySelector('.daily-calendar');
 let halloween = null;
 let districtActionIconLoadId = 0;
-let dailyInfoLoadId = 0;
+let dailyInfo = null;
+let dailyRequest = null;
+let dailyDay = null;
+let dailyTimer;
 
 /** Атомарно обновить tagged-union территории.
  * `districtId` существует только для активного district mode; последняя
@@ -104,7 +108,17 @@ function initEventListeners() {
         requestStart(event, { chase: halloween?.chaseModeOn() });
     });
     document.getElementById('resume-btn').addEventListener('click', event => requestStart(event, { resume: true }));
-    document.getElementById('daily-btn').addEventListener('click', event => requestStart(event, { daily: true }));
+    dailyButton.addEventListener('click', openDaily);
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        // Пока меню было в фоне, в другой вкладке могли доиграть вызов.
+        if (dailyInfo?.played === false && document.getElementById('start-screen').classList.contains('active')) {
+            initDailyButton();
+        } else {
+            checkDailyDate();
+        }
+    });
+    window.addEventListener('pageshow', checkDailyDate);
     document.getElementById('cancel-new-game').addEventListener('click', () => newGameDialog.close());
     newGameDialog.addEventListener('keydown', () => newGameDialog.classList.remove('pointer-opened'));
     newGameDialog.addEventListener('click', event => {
@@ -422,31 +436,81 @@ function syncMovementControl() {
         : 'Свободно перемещайтесь по панораме';
 }
 
-/**
- * Под кнопкой «Вызов дня» показываем результат и число участников.
- */
-async function initDailyButton() {
-    const loadId = ++dailyInfoLoadId;
-    const hint = document.getElementById('daily-hint');
-    try {
-        const { ok, data } = await api.dailyInfo();
-        if (!ok || loadId !== dailyInfoLoadId) return;
+function dailyScore(score) {
+    return `${score.toLocaleString('ru-RU')} ${plural(score, ['очко', 'очка', 'очков'])}`;
+}
 
-        const parts = [];
-        if (data.played) {
-            const score = data.your_score;
-            const points = plural(score, ['очко', 'очка', 'очков']);
-            parts.push(`${score.toLocaleString('ru-RU')} ${points}${data.daily_unranked ? ' вне зачёта' : ''}`);
-        }
-        const players = data.players_today;
-        if (players > 0) {
-            const count = `${players.toLocaleString('ru-RU')} ${plural(players, ['игрок', 'игрока', 'игроков'])}`;
-            parts.push(data.played ? count : `Сегодня ${count}`);
-        }
-        hint.textContent = parts.join(' · ') || defaultDailyHint;
-    } catch (error) {
-        console.error('Ошибка загрузки вызова дня:', error);
+function renderDailyButton(data) {
+    dailyInfo = data;
+    if (typeof data?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.date)) {
+        dailyCalendar.dateTime = data.date;
+        dailyCalendar.textContent = String(Number(data.date.slice(-2)));
     }
+
+    const status = dailyButton.querySelector('.daily-status');
+    status.classList.toggle('is-complete', !!data?.played);
+    status.classList.toggle('in-progress', !!data?.current_round);
+    let text = '';
+    if (data?.played) {
+        text = data.daily_unranked ? 'Вне зачёта' : dailyScore(data.your_score);
+    } else if (data?.current_round) {
+        text = `Раунд ${data.current_round} из ${data.total_rounds}`;
+    } else if (data?.players_today === 0) {
+        text = 'Сыграй первым';
+    } else if (data?.players_today > 0) {
+        const players = data.players_today;
+        text = `${players.toLocaleString('ru-RU')} ${plural(players, ['игрок', 'игрока', 'игроков'])}`;
+    }
+    document.getElementById('daily-status').textContent = text;
+    syncDailyResult();
+}
+
+// Дата в HTML и API — серверная. Часы браузера нужны только для смены
+// дня в открытой вкладке, с тем же фиксированным UTC+3, что и в daily.py.
+const MSK_OFFSET = 3 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function checkDailyDate() {
+    if (dailyDay !== null && Math.floor((Date.now() + MSK_OFFSET) / DAY_MS) !== dailyDay) {
+        initDailyButton();
+    }
+}
+
+async function initDailyButton() {
+    const now = Date.now() + MSK_OFFSET;
+    const day = Math.floor(now / DAY_MS);
+    if (dailyDay !== null && dailyDay !== day) {
+        renderDailyButton({ date: new Date(now).toISOString().slice(0, 10) });
+    } else if (!dailyInfo?.played) {
+        renderDailyButton(null);
+    }
+    dailyDay = day;
+    clearTimeout(dailyTimer);
+    dailyTimer = setTimeout(checkDailyDate, DAY_MS - now % DAY_MS + 100);
+
+    const request = api.dailyInfo();
+    dailyRequest = request;
+    const { ok, data } = await request;
+    if (request !== dailyRequest || !ok) return;
+    if (data.played && !Number.isInteger(data.your_score)) return;
+    if (data.current_round && !Number.isInteger(data.total_rounds)) return;
+    renderDailyButton(data);
+}
+
+async function openDaily(event) {
+    checkDailyDate();
+    // Первый старт не ждёт статистику. Если могла остаться попытка или
+    // другая партия, сначала отличаем просмотр итогов от замены игры.
+    const request = dailyRequest;
+    if (!dailyInfo && (dailyButton.hasAttribute('data-attempt') || game.daily || resumeOffer())) await request;
+    if (request !== dailyRequest || dailyButton.disabled || state.gameStarting ||
+            newGameDialog.open || panoramaDialog.open ||
+            !document.getElementById('start-screen').classList.contains('active')) return;
+    if (dailyInfo?.played) {
+        openLeaderboard({ daily: true });
+        return;
+    }
+    requestStart(event, { daily: true });
 }
 
 /**
@@ -514,11 +578,10 @@ function leaveChallengeMode(message = null) {
 /** Ошибка загрузки видна рядом с кнопками до следующей успешной попытки. */
 function syncMapsNotice() {
     const errors = window.yandexMapsLoadErrors || {};
-    const warning = document.querySelector('#launch-note .api-warning');
+    const warning = document.getElementById('launch-note');
     const message = errors.v2 ? 'Панорамы Яндекса сейчас недоступны'
         : errors.v3 ? 'Карта Яндекса не загрузилась' : '';
     warning.classList.toggle('hidden', !message);
-    document.getElementById('daily-hint').classList.toggle('hidden', !!message);
     if (warning.textContent !== message) warning.textContent = message;
 }
 
@@ -569,7 +632,7 @@ function createGame(opts) {
         district_id: settings.difficulty === 'district' ? settings.districtId : null,
         time_limit: settings.timeLimit || (opts.chase ? halloween.CHASE_TIME_LIMIT : null),
         no_move: settings.noMove,
-        challenge_token: opts.chase ? null : state.challengeToken,
+        challenge_token: opts.chase || opts.daily ? null : state.challengeToken,
         daily: !!opts.daily
     });
 }
@@ -578,7 +641,10 @@ function requestStart(event, opts) {
     if (state.gameStarting || startActions.hasAttribute('aria-busy') ||
             newGameDialog.open || panoramaDialog.open) return;
     const offer = resumeOffer();
-    if (opts.resume || !offer || offer.data?.game_over || (opts.daily && offer.data?.daily)) {
+    // Старая вкладка может хранить вчерашний вызов, который новый старт заменит.
+    const sameDaily = opts.daily && offer?.data?.daily &&
+        (!dailyInfo || dailyInfo.game_id === offer.data.game_id);
+    if (opts.resume || !offer || offer.data?.game_over || sameDaily) {
         startGame(opts);
         return;
     }
@@ -603,7 +669,7 @@ async function startGame(opts) {
     stopRoundTimer();
     document.getElementById('start-btn').disabled = true;
     document.getElementById('resume-btn').disabled = true;
-    document.getElementById('daily-btn').disabled = true;
+    dailyButton.disabled = true;
     // Быстрый старт не должен мигать. Долгое ожидание SDK или сервера
     // обозначаем только на той кнопке, которую выбрал игрок.
     const action = document.getElementById(offer ? 'resume-btn' : opts.daily ? 'daily-btn' : 'start-btn');
@@ -619,14 +685,12 @@ async function startGame(opts) {
             return;
         }
 
-        // Вызов дня уже сыгран сегодня — показываем счёт и топ дня
+        // Например, вызов успели завершить в другой вкладке после /daily.
         if (status === 409 && data && data.already_played) {
-            showToast(`Сегодня ты уже играл: ${data.total_score} ${plural(data.total_score, ['очко', 'очка', 'очков'])}` +
-                (data.daily_unranked ? ' · вне зачёта дня' : ''));
-            state.leaderboardFromFinal = false;
-            state.lbState.period = 'daily';
-            syncLeaderboardFilters();
-            showLeaderboard();
+            dailyRequest = null;
+            renderDailyButton({ played: true, your_score: data.total_score, daily_unranked: data.daily_unranked });
+            showToast(`Сегодня ты уже играл: ${dailyScore(data.total_score)}`);
+            openLeaderboard({ daily: true });
             return;
         }
 
@@ -727,7 +791,7 @@ async function startGame(opts) {
         document.getElementById('start-btn').disabled = false;
         document.getElementById('resume-btn').disabled = false;
         // В режиме погони вызов дня остаётся неактивным.
-        document.getElementById('daily-btn').disabled = !!halloween?.chaseModeOn();
+        dailyButton.disabled = !!halloween?.chaseModeOn();
     }
 }
 
@@ -913,6 +977,7 @@ function returnToSettings() {
     syncSettingsControls();
     showScreen('start-screen');
     initStartActions();
+    if (game.daily) initDailyButton();
     document.getElementById('district-picker-btn').focus();
 }
 
@@ -1460,19 +1525,26 @@ async function loadPlayerStats(playerName) {
 // Таблица лидеров
 // --------------------------------------------------------------------------
 
-function openLeaderboard({ fromGame = false } = {}) {
+function openLeaderboard({ fromGame = false, daily = fromGame && game.daily } = {}) {
     state.leaderboardFromFinal = fromGame;
     destroyFinalMap();
     const source = fromGame ? game : settings;
     const districtId = source.difficulty === 'district' ? source.districtId : null;
     state.lbState = {
         difficulty: fromGame ? game.difficulty : 'all',
-        period: fromGame && game.daily ? 'daily' : 'all',
+        period: daily ? 'daily' : 'all',
         districtId,
     };
     syncLeaderboardFilters();
     showScreen('leaderboard-screen');
     showLeaderboard();
+}
+
+function syncDailyResult() {
+    const notice = document.getElementById('lb-unranked');
+    const visible = state.lbState.period === 'daily' && dailyInfo?.played && dailyInfo.daily_unranked;
+    notice.classList.toggle('hidden', !visible);
+    if (visible) notice.querySelector('strong').textContent = dailyScore(dailyInfo.your_score) + '.';
 }
 
 /**
@@ -1491,6 +1563,7 @@ function syncLeaderboardFilters() {
         b.setAttribute('aria-pressed', String(active));
     });
     const daily = state.lbState.period === 'daily';
+    syncDailyResult();
     document.getElementById('leaderboard-filter')
         .classList.toggle('hidden', daily);
     document.getElementById('lb-district-filter').classList.toggle(

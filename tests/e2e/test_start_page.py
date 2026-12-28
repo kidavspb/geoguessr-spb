@@ -15,7 +15,7 @@ def _positions(page, selectors):
 
 
 START = ('.start-logo, .brand-title, .start-tagline, #player-name, #district-picker-btn, '
-         '#start-btn, #daily-btn, #show-leaderboard-btn, .start-feedback')
+         '#start-btn, #daily-btn, .daily-calendar, #daily-label, #show-leaderboard-btn, .start-feedback')
 
 
 @pytest.mark.parametrize('width,height', [(320, 568), (375, 667), (390, 844), (1280, 800)])
@@ -46,16 +46,92 @@ def test_start_stays_in_place_while_assets_and_daily_load(page, server, width, h
     page.wait_for_load_state('load')
     page.evaluate('document.fonts.ready')
     assert _positions(page, START) == first
+    expect(page.locator('#daily-btn')).to_have_accessible_name('Вызов дня')
 
-    daily[0].fulfill(json={'played': True, 'your_score': 23987,
+    daily[0].fulfill(json={'date': '2026-07-01', 'played': True, 'your_score': 23987,
                            'daily_unranked': True, 'players_today': 173})
-    expect(page.locator('#daily-hint')).to_contain_text('вне зачёта')
+    expect(page.locator('.daily-calendar')).to_have_text('1')
+    expect(page.locator('#daily-btn')).to_have_accessible_name('Вызов дня Вне зачёта')
     assert _positions(page, START) == first
 
     assert not any('halloween' in path or '/api/districts/' in path for path in resources)
     scripts = [path for path in resources if path.startswith('/static/js/')]
     assert len(scripts) == len(set(scripts))
     assert resources.count('/static/img/logo-mark.svg') == 1
+
+
+@pytest.mark.parametrize('day,players,text', [
+    (1, 0, 'Сыграй первым'), (7, 1, '1 игрок'), (11, 2, '2 игрока'), (20, 5, '5 игроков'),
+    (28, 11, '11 игроков'), (31, 21, '21 игрок'), (1, 124, '124 игрока'), (7, 1234, '1 234 игрока'),
+])
+def test_daily_calendar_and_player_count_fit_small_phone(page, server, day, players, text):
+    page.set_viewport_size({'width': 320, 'height': 568})
+    page.route('**/api/daily', lambda route: route.fulfill(json={
+        'date': f'2026-07-{day:02d}', 'played': False, 'players_today': players,
+    }))
+    page.goto(server)
+    expect(page.locator('#daily-btn')).to_have_accessible_name('Вызов дня ' + text)
+    expect(page.locator('.daily-calendar')).to_have_text(str(day))
+    button, calendar, title, status = _positions(page, '#daily-btn, .daily-calendar, #daily-label, .daily-status')
+    assert calendar[2:] == [23, 22]
+    assert calendar[0] - button[0] == 22  # 20 px + рамка
+    assert title[0] - calendar[0] - calendar[2] == 10
+    assert status[0] - title[0] - title[2] >= 8
+    assert button[0] + button[2] - status[0] - status[2] == 22
+    assert title[3] < 24 and status[3] < 24
+
+
+def test_daily_moscow_midnight_and_return_ignore_old_response(page, server):
+    requests = []
+
+    def respond(route):
+        requests.append(route)
+        if len(requests) == 2:
+            route.fulfill(json={'date': '2027-01-01', 'played': True, 'your_score': 18421})
+        elif len(requests) > 2:
+            route.fulfill(status=500, json={'error': 'Нет статистики'})
+
+    page.route('**/api/daily', respond)
+    page.clock.install(time='2026-12-31T20:59:40Z')
+    # Обе сводки должны остаться в полёте до сетевого таймаута (10 с).
+    page.clock.pause_at('2026-12-31T20:59:55Z')
+    with page.expect_request('**/api/daily'):
+        page.goto(server)
+    with page.expect_response('**/api/daily'):
+        page.clock.fast_forward(6000)
+    calendar = page.locator('.daily-calendar')
+    button = page.locator('#daily-btn')
+    expect(calendar).to_have_text('1')
+    expect(button).to_have_accessible_name('Вызов дня 18 421 очко')
+    with page.expect_response('**/api/daily'):
+        requests[0].fulfill(json={'date': '2026-12-31', 'played': False, 'players_today': 0})
+    expect(button).to_have_accessible_name('Вызов дня 18 421 очко')
+    expect(calendar).to_have_text('1')
+
+    # В фоне PWA могла проспать таймер. Даже при ошибке не оставляем вчерашний счёт.
+    page.clock.set_system_time('2027-01-02T03:00:00Z')
+    with page.expect_response('**/api/daily'):
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(calendar).to_have_text('2')
+    expect(button).to_have_accessible_name('Вызов дня')
+    expect(button).to_be_enabled()
+    expect(page.get_by_role('alert')).to_have_count(0)
+
+
+def test_first_daily_start_does_not_wait_for_stats_or_use_challenge_rules(page, server):
+    token = _author_challenge_token(server, difficulty='center', time_limit=180, no_move=True)
+    pending = []
+    page.route('**/api/daily', lambda route: pending.append(route))
+    page.goto(f'{server}/?challenge={token}')
+    expect(page.locator('#challenge-banner')).to_be_visible()
+    expect(page.locator('#daily-btn')).to_have_accessible_name('Вызов дня')
+    with page.expect_response('**/api/game/start', timeout=5000) as start:
+        page.locator('.daily-calendar').click()
+    data = start.value.json()
+    assert data['daily'] and not data['time_limit'] and not data['no_move']
+    assert start.value.request.post_data_json['challenge_token'] is None
+    pending[0].fulfill(status=500, json={})
+    expect(page.locator('.stub-pano')).to_be_visible()
 
 
 @pytest.mark.parametrize('fallback', [False, True])
@@ -84,10 +160,13 @@ def test_visible_logo_and_title_are_centered_even_on_short_screens(page, server,
             assert logo_width == (108 if width <= 480 else 132)
         if height >= 568:
             expect(page.locator('#start-btn')).to_be_in_viewport(ratio=1)
+        start = page.locator('#start-btn').bounding_box()
         daily = page.locator('#daily-btn').bounding_box()
         leaders = page.locator('#show-leaderboard-btn').bounding_box()
-        assert daily['height'] == leaders['height']
-        assert page.locator('#daily-hint').bounding_box()['y'] >= daily['y'] + daily['height']
+        assert start['height'] == 48 and daily['height'] == 52 and leaders['height'] >= 44
+        assert start['x'] == daily['x'] and start['width'] == daily['width']
+        assert 10 <= daily['y'] - start['y'] - start['height'] <= 12
+        assert 0 <= leaders['y'] - daily['y'] - daily['height'] < 10
 
 
 def test_edits_before_javascript_reach_start(page, server):
@@ -126,6 +205,9 @@ def test_slow_sdk_keeps_districts_available_and_shows_progress(page, server, act
     button.press('Enter')
     expect(button).to_have_attribute('aria-busy', 'true')
     expect(page.locator('.btn[aria-busy="true"]')).to_have_count(1)
+    if action == '#daily-btn':
+        expect(button.locator('.daily-calendar')).to_have_css('opacity', '1')
+        expect(button.locator('#daily-label')).to_have_css('opacity', '1')
     assert _positions(page, START) == before
     assert not starts
 
@@ -147,7 +229,7 @@ def test_late_sdk_warning_keeps_start_visible_and_still(page, server, sdk, warni
     expect(page.get_by_role('alert')).to_have_count(0)
     before = _positions(page, START)
     pending[0].abort()
-    expect(page.locator('#launch-note').get_by_role('alert')).to_contain_text(warning)
+    expect(page.get_by_role('alert')).to_contain_text(warning)
     expect(page.locator('.game-intro')).to_be_visible()
     expect(page.locator('#panorama-dialog')).to_be_hidden()
     expect(page.locator('#toast')).to_be_hidden()
