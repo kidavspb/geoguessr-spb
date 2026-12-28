@@ -151,9 +151,10 @@ def test_next_round_does_not_expand_map_under_stationary_pointer(page, server):
     expect(page.locator('#panorama-player .stub-pano')).to_be_visible()
     expect(page.locator('#photo-overlay')).to_be_hidden()
     panel = page.locator('#map-panel')
+    # После смены экрана браузер пересчитывает :hover на следующем кадре.
+    expect(page.locator('#map-panel:hover')).to_have_count(1)
     expect(panel).to_have_css('width', '340px')
     expect(page.locator('.map-wrap')).to_have_css('height', '220px')
-    assert panel.evaluate("el => el.matches(':hover')")
     # Движение внутри карты ещё не означает новое наведение.
     page.mouse.move(1150, 690)
     expect(panel).to_have_css('width', '340px')
@@ -548,20 +549,23 @@ def test_district_choice_polish_and_inactive_slider(page, server):
 
 def test_missing_district_emblem_keeps_map_emoji(page, server):
     """Ошибка декоративного SVG не оставляет пустой или broken-image слот."""
+    emblem_url = '**/static/img/district-icons/krasnogvardeysky.svg*'
     page.route(
-        '**/static/img/district-icons/krasnogvardeysky.svg*',
+        emblem_url,
         lambda route: route.fulfill(status=404, content_type='image/svg+xml', body=''),
     )
     page.goto(server)
     page.locator('#district-picker-btn').click()
     page.locator('#district-list').select_option('krasnogvardeysky')
-    page.get_by_role('button', name='Выбрать район').click()
+    with page.expect_response(emblem_url) as emblem:
+        page.get_by_role('button', name='Выбрать район').click()
 
+    assert emblem.value.status == 404
+    expect(page.locator('.district-action-emblem:not([src])')).to_have_count(1)
     expect(page.locator('#district-action-label')).to_have_text(
         'Красногвардейский район')
     expect(page.locator('.district-action-emoji')).to_be_visible()
     expect(page.locator('.district-action-emblem')).to_be_hidden()
-    assert page.locator('.district-action-emblem').get_attribute('src') is None
 
 
 def test_district_map_mobile_fit_zoom_pan_and_reset(page, server):

@@ -329,24 +329,27 @@ def test_completed_daily_opens_board_and_preserves_ordinary_game(page, server):
     _wait_round(page)
     _answer(page)
     _result(page)
-    daily = []
     starts = []
-    page.route('**/api/daily', lambda route: daily.append(route))
+    page.route('**/api/daily', lambda route: route.fulfill(json={
+        'played': False, 'current_round': 3, 'total_rounds': 5,
+    }), times=1)
     page.on('request', lambda r: starts.append(r) if r.url.endswith('/api/game/start') else None)
-    with page.expect_request('**/api/daily'):
-        page.reload()
-    daily[0].fulfill(json={'played': False, 'current_round': 3, 'total_rounds': 5})
+    page.reload()
     expect(page.locator('#daily-status')).to_have_text('Раунд 3 из 5')
     page.locator('label[for=timer-60]').click()
     expect(page.locator('#resume-game')).to_have_class(re.compile('prefer-new'))
     saved = page.evaluate("sessionStorage.getItem('spb-game')")
-    # В другой вкладке доиграли вызов. Клик до обновления сводки не должен
-    # вызвать диалог замены обычной игры.
-    with page.expect_request('**/api/daily'):
-        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-    page.locator('#daily-btn').click()
+    # В другой вкладке доиграли вызов. Возврат и клик в одном такте JS
+    # гарантируют, что клик произойдёт до получения обновлённой сводки.
+    page.route('**/api/daily', lambda route: route.fulfill(json={
+        'played': True, 'your_score': 18420, 'players_today': 42,
+    }), times=1)
+    with page.expect_response('**/api/daily'):
+        page.evaluate("""() => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            document.getElementById('daily-btn').click();
+        }""")
     expect(page.locator('#new-game-dialog')).to_be_hidden()
-    daily[1].fulfill(json={'played': True, 'your_score': 18420, 'players_today': 42})
     period = page.locator('.lb-period-btn[data-period="daily"]')
     expect(period).to_be_visible()
     expect(period).to_have_attribute('aria-pressed', 'true')
