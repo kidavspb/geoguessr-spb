@@ -782,6 +782,16 @@ def favicon():
                                mimetype='image/vnd.microsoft.icon')
 
 
+@app.get('/apple-touch-icon.png')
+@app.get('/apple-touch-icon-precomposed.png')
+@app.get('/apple-touch-icon-240x240.png')
+@app.get('/apple-touch-icon-240x240-precomposed.png')
+def apple_touch_icon():
+    """Запасные адреса iOS ведут на ту же иконку 180×180, что указана в HTML."""
+    return send_from_directory(app.static_folder, favicon_asset('apple-touch-icon.png'),
+                               mimetype='image/png')
+
+
 @app.route('/api/districts/geometry', methods=['GET'])
 def district_geometry():
     """Локальная GeoJSON-геометрия районов для SVG-selector.

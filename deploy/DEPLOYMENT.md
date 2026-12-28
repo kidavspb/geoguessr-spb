@@ -51,7 +51,12 @@ PROD сам читает публичный `origin/main` по HTTPS и уста
 https://dev.geoguessr.spb.ru
 ```
 
-DEV закрыт HTTP Basic Auth.
+DEV закрыт HTTP Basic Auth. Для установки на домашний экран без авторизации
+разрешены только GET и HEAD манифеста DEV и иконок приложения. Точный список
+путей задан в [конфигурации Apache для DEV](apache/geoguessr-dev.conf).
+После её обновления проверьте, что без пароля `/static/manifest-dev.json`,
+`/favicon.ico`, `/apple-touch-icon.png` и иконки из манифеста возвращают 200,
+а `/`, `/admin`, `/api/districts/map` и `/static/js/main.js` возвращают 401.
 
 Пользователь:
 
