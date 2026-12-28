@@ -433,7 +433,8 @@ def test_panorama_failure_dismissal_preserves_settings_and_focus(page, server):
     expect(page.locator('#toast')).to_be_hidden()
 
 
-def test_new_game_confirmation_survives_panorama_retry(page, server):
+@pytest.mark.parametrize('daily', [False, True])
+def test_new_game_confirmation_survives_panorama_retry(page, server, daily):
     page.goto(server)
     page.locator('#start-btn').click()
     expect(page.locator('.stub-pano')).to_be_visible()
@@ -441,21 +442,25 @@ def test_new_game_confirmation_survives_panorama_retry(page, server):
     page.reload()
     starts = []
     page.on('request', lambda r: starts.append(r) if r.url.endswith('/api/game/start') else None)
-    page.locator('#daily-btn').click()
-    page.locator('#confirm-new-game').click()
+
+    def launch():
+        page.locator('#daily-btn' if daily else '#start-btn').click()
+        if not daily:
+            page.locator('#confirm-new-game').click()
+
+    launch()
     dialog = page.locator('#panorama-dialog')
     expect(dialog).to_be_visible()
     expect(page.locator('#new-game-dialog')).to_be_hidden()
     assert not starts
     dialog.get_by_role('button', name='К настройкам').click()
     expect(page.locator('#resume-btn')).to_be_enabled()
-    page.locator('#daily-btn').click()
-    page.locator('#confirm-new-game').click()
+    launch()
     expect(dialog).to_be_visible()
     page.unroute('**/api-maps.yandex.ru/2.1/**', _block_panorama_sdk)
     dialog.get_by_role('button', name='Повторить загрузку').click()
     expect(page.locator('.stub-pano')).to_be_visible()
-    assert len(starts) == 1 and starts[0].post_data_json['daily']
+    assert len(starts) == 1 and starts[0].post_data_json['daily'] == daily
 
 
 def test_slow_panorama_sdk_does_not_extend_resumed_timer(page, server):

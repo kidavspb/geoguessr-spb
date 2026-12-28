@@ -136,7 +136,8 @@ export const api = {
         client_panorama_rules_version: 1,
     }, { timeoutMs: 15000, validate: validGame }),
 
-    resume: token => request(RESUME_URL, {}, {
+    // В новой вкладке последним действием в общей cookie мог быть вызов дня.
+    resume: token => request(token ? RESUME_URL : `${RESUME_URL}?mode=regular`, {}, {
         token, retries: 1,
         validate: data => data.available === false ||
             (data.available === true && data.resumed === true && validGame(data) &&

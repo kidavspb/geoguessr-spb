@@ -30,6 +30,60 @@ def test_index_only_includes_public_summary_of_playable_round(client, app):
     assert 'data-preview=' not in client.get('/').text
 
 
+def test_daily_does_not_replace_regular_preview_or_cookie_resume(client):
+    regular = client.post('/api/game/start', json={'difficulty': 'center', 'no_move': True}).get_json()
+    location = guess_at_target(client, regular['location'])['next_location']
+    daily = client.post('/api/game/start', json={'daily': True}).get_json()
+    assert client.get('/api/game/resume').get_json()['game_id'] == daily['game_id']
+    assert client.get('/api/game/location', headers=_headers(regular)).get_json() == location
+    for _ in range(5):
+        guess_at_target(client, client.get('/api/game/location').get_json())
+
+    assert client.get('/api/daily').get_json()['played']
+    assert client.get('/api/game/resume').get_json() == {'available': False}
+    resumed = client.get('/api/game/resume?mode=regular').get_json()
+    assert resumed['game_id'] == regular['game_id'] and not resumed['daily']
+    assert resumed['difficulty'] == 'center' and resumed['no_move']
+    assert resumed['location'] == location and resumed['total_score'] == 5000
+    page = client.get('/')
+    assert 'Раунд 2 из 5' in page.text and 'class="start-actions is-split"' in page.text
+    assert 'game_token' not in page.text and 'latitude' not in page.text
+    assert client.post('/api/game/start', json={'daily': True}).status_code == 409
+    assert client.get('/api/game/resume?mode=regular').get_json()['game_id'] == regular['game_id']
+
+
+def test_daily_only_has_no_regular_resume_including_legacy_cookie(client):
+    daily = client.post('/api/game/start', json={'daily': True}).get_json()
+    for legacy in (False, True):
+        if legacy:
+            with client.session_transaction() as cookie:
+                marker = cookie['daily_game']
+                cookie['game_id'] = marker['game_id']
+                cookie['daily_game'] = {'date': marker['date'], 'game_id': marker['game_id']}
+        page = client.get('/')
+        assert page.cache_control.private and page.cache_control.no_store
+        assert 'data-preview=' not in page.text and 'class="start-actions is-split"' not in page.text
+        assert client.get('/api/game/resume?mode=regular').get_json() == {'available': False}
+        assert client.get('/api/game/resume').get_json()['game_id'] == daily['game_id']
+        assert client.get('/api/daily').get_json()['current_round'] == 1
+
+
+def test_new_regular_game_and_resumed_daily_select_the_correct_round(client):
+    daily = client.post('/api/game/start', json={'daily': True}).get_json()
+    second = guess_at_target(client, daily['location'])['next_location']
+    first = client.post('/api/game/start', json={}).get_json()
+    assert client.get('/api/game/location').get_json() == first['location']
+    again = client.post('/api/game/start', json={'daily': True}).get_json()
+    assert again['resumed'] and again['location'] == second
+    assert client.get('/api/game/location').get_json() == second
+    assert client.get('/api/game/resume?mode=regular').get_json()['game_id'] == first['game_id']
+    new = client.post('/api/game/start', json={}).get_json()
+    assert client.get('/api/game/resume').get_json()['game_id'] == new['game_id']
+    assert client.get('/api/game/resume?mode=regular').get_json()['game_id'] == new['game_id']
+    assert client.get('/api/game/location', headers=_headers(daily)).get_json() == second
+    assert client.get('/api/daily').get_json()['current_round'] == 2
+
+
 def test_tabs_keep_their_own_rounds_and_results_after_another_start(client, app):
     one = client.post('/api/game/start', json={'player_name': 'Один'}).get_json()
     two = client.post('/api/game/start', json={'player_name': 'Два'}).get_json()

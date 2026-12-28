@@ -314,13 +314,213 @@ def test_daily_button_resumes_same_round_once_without_confirmation(page, server)
     button = page.locator('#daily-btn')
     expect(button).to_have_accessible_name('Вызов дня Раунд 3 из 5')
     expect(button.locator('.daily-play')).to_be_visible()
-    expect(page.locator('#resume-round')).to_have_text('Раунд 3 из 5')
+    expect(page.locator('#resume-btn')).to_be_hidden()
+    expect(page.locator('#start-btn')).to_have_text('Начать игру')
     starts = []
     page.on('request', lambda r: starts.append(r) if r.url.endswith('/api/game/start') else None)
     button.evaluate('button => { button.click(); button.click() }')
     _wait_round(page, 3)
     assert len(starts) == 1 and starts[0].post_data_json['daily']
     expect(page.locator('#new-game-dialog')).to_be_hidden()
+
+
+def test_legacy_daily_pin_moves_to_daily_button_only(page, server):
+    page.goto(server)
+    page.locator('#daily-btn').click()
+    _wait_round(page)
+    page.locator('#map').click(position={'x': 100, 'y': 110})
+    page.evaluate("""() => {
+        sessionStorage.setItem('spb-game', sessionStorage.getItem('spb-daily-game'));
+        sessionStorage.removeItem('spb-daily-game');
+    }""")
+    page.reload()
+    expect(page.locator('#daily-status')).to_have_text('Раунд 1 из 5')
+    expect(page.locator('#resume-btn')).to_be_hidden()
+    assert page.evaluate("sessionStorage.getItem('spb-game')") is None
+    page.locator('#daily-btn').click()
+    _wait_round(page)
+    expect(page.locator('#map .stub-marker')).to_have_count(1)
+
+
+@pytest.mark.parametrize('storage', [True, False])
+def test_daily_and_regular_keep_separate_rounds_settings_and_pins(page, server, storage):
+    if not storage:
+        page.add_init_script("""Object.defineProperty(window, 'sessionStorage', {
+            get() { throw new Error('Storage disabled'); }
+        })""")
+    page.goto(server)
+    page.get_by_role('button', name='Центр', exact=True).click()
+    page.get_by_role('switch').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+    score = page.locator('#result-score').inner_text()
+    page.locator('#next-round-btn').click()
+    _wait_round(page, 2)
+    read_pin = "async () => (await import('/static/js/state.js')).state.guessCoords"
+    page.locator('#map').click(position={'x': 85, 'y': 80})
+    regular_pin = page.evaluate(read_pin)
+    page.reload()
+    page.locator('#daily-btn').click()
+    for n in (1, 2):
+        _wait_round(page, n)
+        assert page.evaluate(read_pin) is None
+        _answer(page)
+        _result(page)
+        page.locator('#next-round-btn').click()
+    _wait_round(page, 3)
+    page.locator('#map').click(position={'x': 140, 'y': 90})
+    daily_pin = page.evaluate(read_pin)
+    assert daily_pin and regular_pin and daily_pin != regular_pin
+
+    page.reload()
+    expect(page.locator('#daily-status')).to_have_text('Раунд 3 из 5')
+    expect(page.locator('#resume-btn')).to_have_accessible_description('Раунд 2 из 5')
+    expect(page.locator('#territory-value')).to_have_text('Центр')
+    expect(page.get_by_role('switch')).not_to_be_checked()
+    page.locator('#resume-btn').click()
+    _wait_round(page, 2)
+    expect(page.locator('#total-score')).to_have_text(score)
+    assert page.evaluate(read_pin) == (regular_pin if storage else None)
+    page.reload()
+    page.locator('#daily-btn').click()
+    _wait_round(page, 3)
+    assert page.evaluate(read_pin) == (daily_pin if storage else None)
+    for n in (3, 4, 5):
+        _wait_round(page, n)
+        _answer(page)
+        _result(page)
+        page.locator('#next-round-btn').click()
+    page.locator('#home-btn').click()
+    expect(page.locator('.daily-check')).to_be_visible()
+    expect(page.locator('#resume-btn')).to_have_accessible_description('Раунд 2 из 5')
+    page.locator('#resume-btn').click()
+    _wait_round(page, 2)
+    assert page.evaluate(read_pin) == (regular_pin if storage else None)
+    expect(page.locator('#total-score')).to_have_text(score)
+
+
+@pytest.mark.parametrize('daily', [False, True])
+def test_switching_modes_preserves_unconfirmed_answer(page, server, daily):
+    page.goto(server)
+    page.locator('#daily-btn' if daily else '#start-btn').click()
+    _wait_round(page)
+    sent = []
+
+    def interrupted(route):
+        sent.append(route.request.post_data_json)
+        route.abort()
+
+    page.route('**/api/game/guess', interrupted)
+    _answer(page)
+    expect(page.locator('#retry-guess-btn')).to_be_visible(timeout=10000)
+    page.locator('#guess-back-btn').click()
+    page.unroute('**/api/game/guess')
+    page.locator('#start-btn' if daily else '#daily-btn').click()
+    _wait_round(page)
+    expect(page.locator('#guess-btn')).to_be_disabled()
+    # В обоих режимах сохранённый ответ можно отправить и при сбое панорам.
+    page.route('**/api-maps.yandex.ru/2.1/**', lambda route: route.abort())
+    page.reload()
+    expect(page.locator('#launch-note')).to_contain_text('Панорамы Яндекса')
+    with page.expect_request('**/api/game/guess') as replay:
+        page.locator('#daily-btn' if daily else '#resume-btn').click()
+    assert replay.value.post_data_json == sent[0]
+    _result(page)
+
+
+@pytest.mark.parametrize('ready', [True, False])
+def test_daily_warns_about_active_timer_and_keeps_original_deadline(page, server, ready):
+    if not ready:
+        page.route('**/api/game/ready', lambda route: route.abort())
+    page.goto(server)
+    page.locator('label[for=timer-60]').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    read_deadline = "async () => (await import('/static/js/state.js')).state.roundDeadline"
+    deadline = page.evaluate(read_deadline)
+    page.reload()
+    daily = page.locator('#daily-btn')
+    daily.click()
+    dialog = page.locator('#new-game-dialog')
+    expect(dialog).to_have_accessible_name('Перейти к вызову дня?')
+    expect(dialog).to_contain_text('таймер раунда продолжит идти')
+    expect(dialog).not_to_contain_text('потерян')
+    page.locator('#cancel-new-game').click()
+    page.locator('#start-btn').click()
+    expect(dialog).to_have_accessible_name('Начать новую игру?')
+    expect(dialog).to_contain_text('прогресс будет потерян')
+    page.keyboard.press('Escape')
+    daily.click()
+    page.locator('#confirm-new-game').click()
+    _wait_round(page)
+    expect(page.locator('#timer-chip')).to_be_hidden()
+    page.reload()
+    page.locator('#resume-btn').click()
+    _wait_round(page)
+    assert page.evaluate(read_deadline) <= deadline
+
+
+def test_daily_skips_timer_warning_between_rounds_and_after_expiry(page, server):
+    page.clock.install()
+    page.goto(server)
+    page.locator('label[for=timer-60]').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    _answer(page)
+    _result(page)
+    page.reload()
+    page.locator('#daily-btn').click()
+    _wait_round(page)
+    page.reload()
+    page.locator('#resume-btn').click()
+    _wait_round(page, 2)
+    page.reload()
+    expect(page.locator('#daily-status')).to_have_text('Раунд 1 из 5')
+    page.clock.fast_forward(65000)
+    page.locator('#daily-btn').click()
+    _wait_round(page)
+    expect(page.locator('#timer-chip')).to_be_hidden()
+
+
+def test_first_daily_with_regular_save_does_not_wait_for_stats(page, server):
+    page.goto(server)
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    saved = page.evaluate("sessionStorage.getItem('spb-game')")
+    pending = []
+    page.route('**/api/daily', lambda route: pending.append(route))
+    with page.expect_request('**/api/daily'):
+        page.reload()
+    expect(page.locator('#resume-btn')).to_be_visible()
+    with page.expect_response('**/api/game/start', timeout=5000) as response:
+        page.locator('#daily-btn').click()
+    assert response.value.json()['daily']
+    pending[0].fulfill(status=500, json={})
+    _wait_round(page)
+    assert page.evaluate("sessionStorage.getItem('spb-game')") == saved
+
+
+def test_daily_completed_in_another_tab_takes_priority_over_timer_warning(page, server):
+    page.goto(server)
+    page.locator('label[for=timer-180]').click()
+    page.locator('#start-btn').click()
+    _wait_round(page)
+    page.reload()
+    expect(page.locator('#daily-status')).not_to_be_empty()
+    expect(page.locator('#daily-btn')).not_to_have_attribute('data-attempt', re.compile('.*'))
+    # В другой вкладке успели и начать, и завершить вызов.
+    page.route('**/api/daily', lambda route: route.fulfill(json={
+        'played': True, 'your_score': 18420, 'players_today': 42,
+    }))
+    with page.expect_response('**/api/daily'):
+        page.evaluate("""() => {
+            document.dispatchEvent(new Event('visibilitychange'));
+            document.getElementById('daily-btn').click();
+        }""")
+    expect(page.locator('#new-game-dialog')).to_be_hidden()
+    expect(page.locator('[data-period="daily"]')).to_have_attribute('aria-pressed', 'true')
 
 
 def test_completed_daily_opens_board_and_preserves_ordinary_game(page, server):

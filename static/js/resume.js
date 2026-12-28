@@ -1,4 +1,4 @@
-/** Вкладка хранит доступ к своей игре и ввод, который сервер ещё не подтвердил.
+/** Вкладка раздельно хранит ввод и доступ к обычной игре и вызову дня.
  * Раунд, счёт и остаток времени при продолжении всегда перечитываем с сервера.
  */
 import { state } from './state.js';
@@ -6,14 +6,16 @@ import { api } from './api.js';
 import { plural } from './utils.js';
 
 const KEY = 'spb-game';
+const DAILY_KEY = 'spb-daily-game';
 const actions = document.getElementById('resume-game');
-let saved = readSavedGame();
+let saved = readSavedGame(KEY);
+let savedDaily = readSavedGame(DAILY_KEY);
 let loadId = 0;
 let offered = null;
 
-function readSavedGame() {
+function readSavedGame(key) {
     try {
-        const data = JSON.parse(sessionStorage.getItem(KEY));
+        const data = JSON.parse(sessionStorage.getItem(key));
         if (typeof data?.token === 'string' && /^[\w.-]+$/.test(data.token)) return data;
     } catch (error) {
         // Без sessionStorage продолжить последнюю игру позволит cookie.
@@ -21,21 +23,23 @@ function readSavedGame() {
     return null;
 }
 
-function writeSavedGame(data) {
-    saved = data;
+function writeSavedGame(data, daily = false) {
+    const key = daily ? DAILY_KEY : KEY;
+    if (daily) savedDaily = data;
+    else saved = data;
     try {
-        if (data) sessionStorage.setItem(KEY, JSON.stringify(data));
-        else sessionStorage.removeItem(KEY);
+        if (data) sessionStorage.setItem(key, JSON.stringify(data));
+        else sessionStorage.removeItem(key);
     } catch (error) {
         // Пока вкладка открыта, достаточно памяти.
     }
 }
 
 export function rememberGame(draft = null) {
-    const { id, token, chase } = state.game;
+    const { id, token, chase, daily } = state.game;
     if (!token) return;
-    const clock = saved?.id === id && !state.pendingGuess ? saved.clock : null;
-    writeSavedGame({ id, token, chase, draft, pending: state.pendingGuess, clock });
+    const clock = !daily && saved?.id === id && !state.pendingGuess ? saved.clock : null;
+    writeSavedGame({ id, token, chase, draft, pending: state.pendingGuess, clock }, daily);
 }
 
 export function rememberMarker() {
@@ -61,14 +65,23 @@ export function rememberDeadline() {
     writeSavedGame({ ...saved, clock });
 }
 
-export function savedDeadline() {
+export function savedDeadline(location = state.currentLocation) {
     const clock = saved?.clock;
-    return matchesRound(clock, state.currentLocation) && Number.isFinite(clock.deadline)
+    return matchesRound(clock, location) && Number.isFinite(clock.deadline)
         ? clock.deadline : null;
 }
 
+// Настроенный лимит не означает, что панорама уже показана и отсчёт начался.
+function runningDeadline(data) {
+    if (!data?.time_limit || !data.location) return null;
+    const local = savedDeadline(data.location);
+    const remaining = data.location.remaining_ms;
+    if (!Number.isFinite(remaining)) return local;
+    return Math.min(local ?? Infinity, Date.now() + remaining);
+}
+
 export function savedMarker() {
-    const draft = saved?.draft;
+    const draft = (state.game.daily ? savedDaily : saved)?.draft;
     return matchesRound(draft, state.currentLocation) &&
         Number.isFinite(draft.latitude) && Number.isFinite(draft.longitude)
         ? [draft.longitude, draft.latitude] : null;
@@ -121,7 +134,7 @@ function renderProgress(data, resume) {
     const seconds = data.time_limit;
     const time = !seconds ? 'Без лимита' : seconds % 60 ? `${seconds} с` : `${seconds / 60} мин`;
     document.getElementById('resume-settings').textContent = [
-        data.daily ? 'Вызов дня' : data.district_name || data.difficulty_name,
+        data.district_name || data.difficulty_name,
         time, data.no_move ? 'Без\u00a0перемещения' : 'С\u00a0перемещением'
     ].filter(Boolean).join(' · ');
 }
@@ -134,9 +147,9 @@ export function hideResumeButton() {
     renderOffer();
 }
 
-export function forgetGame() {
-    hideResumeButton();
-    writeSavedGame(null);
+export function forgetGame(daily = false) {
+    if (!daily) hideResumeButton();
+    writeSavedGame(null, daily);
 }
 
 export function isGameUnavailable({ ok, status, data }) {
@@ -145,10 +158,15 @@ export function isGameUnavailable({ ok, status, data }) {
 
 /** Cookie общая для всех вкладок, а сохранённая партия вкладки имеет приоритет. */
 export function initialResumePreview() {
+    // У прежнего клиента была одна запись. Переносим и ещё не отправленный ввод.
+    if (saved && saved.id === Number(document.getElementById('daily-btn').dataset.attempt)) {
+        writeSavedGame(saved, true);
+        writeSavedGame(null);
+    }
     if (!actions.dataset.preview || !actions.dataset.resumeUrl) return null;
     const preview = JSON.parse(actions.dataset.preview);
     delete actions.dataset.preview;
-    if (!saved || saved.id === preview.game_id) return preview;
+    if (!preview.daily && (!saved || saved.id === preview.game_id)) return preview;
     renderOffer();
     return null;
 }
@@ -164,16 +182,21 @@ export async function offerResume(checkCookie = false, preview = null) {
         actions.inert = true;
         const response = await api.resume(saved?.token);
         if (loadId !== generation) return;
-        if (isGameUnavailable(response)) {
+        // В старой вкладке мог остаться токен вчерашнего вызова.
+        if (isGameUnavailable(response) || response.data?.daily) {
+            const retryRegular = response.data?.daily && saved;
             forgetGame();
+            if (retryRegular) return offerResume(true);
             return;
         }
         data = response.ok ? response.data : null;
     }
     // При сбое связи доступен повтор, но неизвестный прогресс не рисуем.
+    const restored = data ? restoreInput(data) : {};
     offered = {
         token: data?.game_token || saved?.token,
-        chase: data ? !data.game_over && restoreInput(data).chase : saved?.chase,
+        chase: data ? !data.game_over && restored.chase : saved?.chase,
+        deadline: restored.pending ? null : runningDeadline(data),
         data
     };
     renderOffer();
@@ -186,6 +209,12 @@ export function resumeOffer() {
     return offered;
 }
 
+// Повтор уже выбранного ответа не требует панорамы. Для вчерашней
+// попытки или другого набора точек токен вкладки не используем.
+export function pendingDailyToken(gameId) {
+    return savedDaily?.pending && savedDaily.id === gameId ? savedDaily.token : null;
+}
+
 // В новой вкладке единственной ссылкой на партию могла быть cookie.
 // /start меняет её даже при потере тела ответа.
 export function preserveOfferedGame() {
@@ -196,10 +225,11 @@ export function preserveOfferedGame() {
 }
 
 export function restoreInput(data) {
-    if (!data.resumed || saved?.id !== data.game_id) return {};
+    const record = data.daily ? savedDaily : saved;
+    if (!data.resumed || record?.id !== data.game_id) return {};
     return {
-        chase: saved.chase && Boolean(document.getElementById('chase-layer')),
-        draft: matchesRound(saved.draft, data.location) ? saved.draft : null,
-        pending: matchesRound(saved.pending, data.location) ? saved.pending : null
+        chase: record.chase && Boolean(document.getElementById('chase-layer')),
+        draft: matchesRound(record.draft, data.location) ? record.draft : null,
+        pending: matchesRound(record.pending, data.location) ? record.pending : null
     };
 }

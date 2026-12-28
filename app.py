@@ -261,9 +261,15 @@ def _parse_requested_territory(data):
     return difficulty, None, None
 
 
-def _current_game(*, lock=False):
-    """Вкладка явно выбирает партию. Прежние клиенты используют cookie."""
-    game_id = g.tab_game_id if 'tab_game_id' in g else session.get('game_id')
+def _current_game(*, lock=False, regular=False):
+    """Токен выбирает игру вкладки. Без него прежние клиенты играют в последнюю."""
+    daily = session.get('daily_game', {})
+    if 'tab_game_id' in g:
+        game_id = g.tab_game_id
+    elif not regular and daily.get('active'):
+        game_id = daily['game_id']
+    else:
+        game_id = session.get('game_id')
     if not game_id:
         return None
     if lock:
@@ -314,6 +320,13 @@ def _remaining_ms(deadline):
     return max(0, int((deadline - utcnow()).total_seconds() * 1000))
 
 
+def _round_timer(game, rnd):
+    if not game.time_limit or rnd.started_at is None:
+        return {}
+    deadline = _aware_utc(rnd.started_at) + timedelta(seconds=game.time_limit)
+    return {'remaining_ms': _remaining_ms(deadline)}
+
+
 def _location_payload(game, rnd):
     """Публичные данные точки, достаточные клиенту для поиска панорамы."""
     payload = {
@@ -340,9 +353,7 @@ def _location_payload(game, rnd):
     if game.daily_date is not None:
         payload['daily'] = True
         payload['daily_unranked'] = game.daily_unranked
-    if rnd.started_at is not None and game.time_limit:
-        deadline = _aware_utc(rnd.started_at) + timedelta(seconds=game.time_limit)
-        payload['remaining_ms'] = _remaining_ms(deadline)
+    payload.update(_round_timer(game, rnd))
     return payload
 
 
@@ -360,28 +371,33 @@ def _game_summary(game):
 
 
 def _resume_preview():
-    """Проверить игру из cookie и её активный раунд одним чтением."""
+    """Зелёная кнопка продолжает только обычную партию, в том числе со старой cookie."""
     game_id = session.get('game_id')
     if not game_id:
         return None
-    row = db.session.query(GameSession, GameRound.round_number).join(
+    row = db.session.query(GameSession, GameRound).join(
         GameRound, (GameRound.session_id == GameSession.id) &
         (GameRound.round_number == GameSession.current_round + 1),
     ).filter(
         GameSession.id == game_id, GameSession.completed_at.is_(None),
+        GameSession.daily_date.is_(None),
         GameRound.round_number.between(1, ROUNDS_PER_GAME),
         GameRound.answered_at.is_(None),
         GameRound.gen_latitude.between(-90, 90), GameRound.gen_longitude.between(-180, 180),
     ).first()
     if not row:
         return None
-    game, number = row
+    game, rnd = row
     if game.difficulty == DISTRICT_MODE:
         if not is_valid_district_id(game.district_id):
             return None
     elif game.difficulty not in DIFFICULTY_SETTINGS:
         return None
-    return {**_game_summary(game), 'resumed': True, 'location': {'round': number}}
+    location = {'round': rnd.round_number}
+    if game.time_limit:
+        # Сопоставляем с локальным отсчётом вкладки, даже если /ready не дошёл.
+        location.update(round_id=rnd.id, location_version=rnd.skips or 0, **_round_timer(game, rnd))
+    return {**_game_summary(game), 'resumed': True, 'location': location}
 
 
 def _game_payload(game, *, resumed=False):
@@ -640,7 +656,7 @@ def _select_tab_game():
 def _report_request_timing(response):
     """Отделить медленный сервер от медленного SDK/тайлов в диагностике."""
     if (request.path.startswith('/api/game/') or request.endpoint == 'daily_info'
-            or (request.endpoint == 'index' and session.get('game_id'))):
+            or (request.endpoint == 'index' and ('game_id' in session or 'daily_game' in session))):
         # Результаты, координаты текущего раунда и доступ вкладки приватны.
         response.headers['Cache-Control'] = 'private, no-store'
     elif request.path.startswith('/static/') and request.args.get('v'):
@@ -865,13 +881,21 @@ def district_picker_map():
 # Игровое API
 # --------------------------------------------------------------------------
 
+def _select_daily_game(game):
+    # game_id остаётся за обычной партией. Флаг нужен запросам без токена,
+    # чтобы они по-прежнему относились к только что запущенной игре.
+    session['daily_game'] = {
+        'date': game.daily_date.isoformat(), 'game_id': game.id, 'active': True,
+    }
+
+
 @app.route('/api/game/start', methods=['POST'])
 @limiter.limit('10 per minute')
 def start_game():
     """Начать новую игру.
 
-    Всё состояние (точки раундов, прогресс) хранится на сервере; в cookie
-    клиента остаётся только id игры. При переданном challenge_token игра
+    Всё состояние (точки раундов, прогресс) хранится на сервере. В cookie
+    остаются ссылки на обычную игру и вызов дня. При переданном challenge_token игра
     стартует с теми же точками, что у автора челленджа.
     """
     data = _json_object()
@@ -909,7 +933,7 @@ def start_game():
                         'daily_unranked': prev_game.daily_unranked,
                     }), 409
                 # Недоигранный вызов — продолжаем его же
-                session['game_id'] = prev_game.id
+                _select_daily_game(prev_game)
                 resumed_payload = _game_payload(prev_game, resumed=True)
                 resumed_payload['message'] = 'Продолжаем вызов дня!'
                 return jsonify(resumed_payload)
@@ -1013,10 +1037,12 @@ def start_game():
 
     db.session.commit()
 
-    session['game_id'] = game_session.id
     if daily is not None:
-        session['daily_game'] = {'date': daily.date.isoformat(),
-                                 'game_id': game_session.id}
+        _select_daily_game(game_session)
+    else:
+        session['game_id'] = game_session.id
+        if session.get('daily_game', {}).get('active'):
+            session['daily_game'] = {**session['daily_game'], 'active': False}
 
     app.logger.info(
         'Игра начата: game_id=%s, player=%r, difficulty=%s, time_limit=%s, '
@@ -1038,8 +1064,10 @@ def start_game():
 @app.get('/api/game/resume')
 def resume_game():
     """Восстановление не создаёт игру, не меняет cookie и не запускает таймер."""
-    game = _current_game()
-    if game is None or (game.completed_at is not None and 'tab_game_id' not in g):
+    regular = request.args.get('mode') == 'regular'
+    game = _current_game(regular=regular)
+    if (game is None or (regular and game.daily_date is not None)
+            or (game.completed_at is not None and 'tab_game_id' not in g)):
         return jsonify({'available': False})
     # После потери последнего ответа вкладка всё ещё может открыть итоги.
     return jsonify(available=True, **_game_payload(game, resumed=True))
@@ -1577,8 +1605,8 @@ def daily_info():
     if previous and previous.get('date') == date.isoformat():
         prev_game = db.session.get(GameSession, previous.get('game_id'))
         if prev_game is not None and prev_game.completed_at is None:
-            # Вкладка может хранить обычную игру или вчерашний вызов.
-            # ID нужен для сравнения с предложением «Продолжить».
+            # Вкладка может хранить неподтверждённый ответ вчерашнего вызова.
+            # Повторять его можно только для той же самой попытки.
             payload['game_id'] = prev_game.id
             # current_round в БД — число уже принятых ответов.
             payload['current_round'] = (prev_game.current_round or 0) + 1

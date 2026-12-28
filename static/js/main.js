@@ -7,7 +7,7 @@ import { plural, escapeHtml, getScoreClass, showScreen, showToast, reachGoal, ra
 import { api } from './api.js';
 import {
     initialResumePreview, offerResume, hideResumeButton, resumeOffer, isGameUnavailable, preserveOfferedGame,
-    restoreInput, rememberGame, forgetGame, savedDeadline, rememberDeadline
+    restoreInput, rememberGame, forgetGame, savedDeadline, rememberDeadline, pendingDailyToken
 } from './resume.js';
 import {
     loadPanorama, prefetchNextRound, discardPreloaded, returnToPanoStart,
@@ -32,6 +32,7 @@ const newGameDialog = document.getElementById('new-game-dialog');
 const panoramaDialog = document.getElementById('panorama-dialog');
 const dailyButton = document.getElementById('daily-btn');
 const dailyCalendar = dailyButton.querySelector('.daily-calendar');
+let resumeRequest = null;
 let halloween = null;
 let districtActionIconLoadId = 0;
 let dailyInfo = null;
@@ -172,6 +173,7 @@ function initEventListeners() {
         destroyMainMap();
         destroyFinalMap();
         showScreen('start-screen');
+        if (game.daily) initStartActions();
         initDailyButton();
     });
     document.getElementById('final-leaderboard-btn').addEventListener(
@@ -244,7 +246,8 @@ function applyGameSettings(data) {
 
 async function initStartActions({ restoreSettings = false, checkCookie = false, preview = null } = {}) {
     const initial = { ...settings };
-    const data = await offerResume(checkCookie, preview);
+    resumeRequest = offerResume(checkCookie, preview);
+    const data = await resumeRequest;
     if (!data || data.game_over || state.challengeToken) return;
 
     // Пока шёл запрос, игрок мог уже выбрать настройки новой партии.
@@ -442,6 +445,7 @@ function dailyScore(score) {
 
 function renderDailyButton(data) {
     dailyInfo = data;
+    if (data) dailyButton.toggleAttribute('data-attempt', !!(data.played || data.current_round));
     if (typeof data?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(data.date)) {
         dailyCalendar.dateTime = data.date;
         dailyCalendar.textContent = String(Number(data.date.slice(-2)));
@@ -497,12 +501,19 @@ async function initDailyButton() {
     renderDailyButton(data);
 }
 
+function regularTimerRunning() {
+    const deadline = resumeOffer()?.deadline;
+    return Number.isFinite(deadline) && deadline > Date.now();
+}
+
 async function openDaily(event) {
     checkDailyDate();
-    // Первый старт не ждёт статистику. Если могла остаться попытка или
-    // другая партия, сначала отличаем просмотр итогов от замены игры.
+    // У итогов приоритет над предупреждением о таймере обычной партии.
     const request = dailyRequest;
-    if (!dailyInfo && (dailyButton.hasAttribute('data-attempt') || game.daily || resumeOffer())) await request;
+    if (!dailyInfo?.played && startActions.hasAttribute('aria-busy')) await resumeRequest;
+    if (!dailyInfo && (dailyButton.hasAttribute('data-attempt') || game.daily || regularTimerRunning())) {
+        await request;
+    }
     if (request !== dailyRequest || dailyButton.disabled || state.gameStarting ||
             newGameDialog.open || panoramaDialog.open ||
             !document.getElementById('start-screen').classList.contains('active')) return;
@@ -641,17 +652,20 @@ function requestStart(event, opts) {
     if (state.gameStarting || startActions.hasAttribute('aria-busy') ||
             newGameDialog.open || panoramaDialog.open) return;
     const offer = resumeOffer();
-    // Старая вкладка может хранить вчерашний вызов, который новый старт заменит.
-    const sameDaily = opts.daily && offer?.data?.daily &&
-        (!dailyInfo || dailyInfo.game_id === offer.data.game_id);
-    if (opts.resume || !offer || offer.data?.game_over || sameDaily) {
+    if (opts.resume || !offer || offer.data?.game_over || (opts.daily && !regularTimerRunning())) {
         startGame(opts);
         return;
     }
-    document.getElementById('confirm-new-game').onclick = () => {
+    const confirm = document.getElementById('confirm-new-game');
+    document.getElementById('new-game-title').textContent = opts.daily
+        ? 'Перейти к вызову дня?' : 'Начать новую игру?';
+    document.getElementById('new-game-warning').textContent = opts.daily
+        ? 'Партия сохранится, но таймер раунда продолжит идти.'
+        : 'При начале новой игры текущий прогресс будет потерян.';
+    confirm.textContent = opts.daily ? 'К вызову дня' : 'Начать новую игру';
+    confirm.onclick = () => {
         if (!newGameDialog.open) return;
         newGameDialog.close();
-        preserveOfferedGame();
         startGame(opts);
     };
     // WebKit применяет :focus-visible к autofocus даже после клика или касания.
@@ -664,6 +678,8 @@ async function startGame(opts) {
     if (state.gameStarting) return;
     const offer = opts.resume ? resumeOffer() : null;
     if (opts.resume && !offer) return;
+    const dailyToken = opts.daily ? pendingDailyToken(dailyInfo?.game_id) : null;
+    const resuming = !!(offer || dailyToken);
     if (offer?.chase) halloween?.resumeChaseSound();
     state.gameStarting = true;
     stopRoundTimer();
@@ -676,11 +692,13 @@ async function startGame(opts) {
     const busyTimer = setTimeout(() => action.setAttribute('aria-busy', 'true'), 350);
 
     try {
-        if (!offer && !await checkStartPanorama(opts, action)) return;
-        const response = offer ? await api.resume(offer.token) : await createGame(opts);
+        if (!resuming && !await checkStartPanorama(opts, action)) return;
+        if (!offer) preserveOfferedGame();
+        const response = resuming ? await api.resume(dailyToken || offer.token) : await createGame(opts);
         const { ok, status, data } = response;
-        if (offer && (!ok || !data.available)) {
-            if (isGameUnavailable(response)) forgetGame();
+        if (resuming && (!ok || !data.available || data.daily !== !!opts.daily)) {
+            if (isGameUnavailable(response) || ok) forgetGame(!!opts.daily);
+            if (dailyToken) initDailyButton();
             showToast(data?.error || 'Эту игру больше нельзя продолжить');
             return;
         }
@@ -702,7 +720,8 @@ async function startGame(opts) {
             alert('Ошибка: ' + (data ? data.error : status));
             // POST /start повторять опасно. Если cookie уже установилась,
             // можно подобрать созданную партию без второго старта.
-            if (response.networkError && !resumeOffer()) initStartActions({ checkCookie: true });
+            if (response.networkError && opts.daily) initDailyButton();
+            else if (response.networkError && !resumeOffer()) initStartActions({ checkCookie: true });
             return;
         }
         // Остаток времени актуален на момент ответа /resume. Пока ждём
@@ -710,7 +729,7 @@ async function startGame(opts) {
         const locationReceivedAt = Date.now();
         const restored = restoreInput(data);
         // Отправить уже зафиксированную догадку и получить итоги можно без SDK.
-        if (offer && !data.game_over && !restored.pending &&
+        if (resuming && !data.game_over && !restored.pending &&
                 !await checkStartPanorama(opts, action, data)) return;
         state.finalResults = null;
 
@@ -731,7 +750,7 @@ async function startGame(opts) {
             await showFinalResults();
             return;
         }
-        hideResumeButton();
+        if (!game.daily) hideResumeButton();
         state.pendingGuess = restored.pending || null;
         rememberGame(restored.draft);
         halloween?.setChaseGame(game.chase);
@@ -1390,7 +1409,7 @@ async function showFinalResults() {
         document.getElementById('final-unranked').classList.toggle('hidden', !data.daily_unranked);
         showChallengeButton(data.challenge_token, data.total_score);
         showScreen('final-screen');
-        forgetGame();
+        forgetGame(game.daily);
 
         // Карта и статистика — после показа экрана (карте нужен размер контейнера)
         renderFinalMap(data.rounds || []);

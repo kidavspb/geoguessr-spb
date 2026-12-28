@@ -357,7 +357,6 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
     }
 
     #show-leaderboard-btn:hover {
-        color: var(--cream);
         background-color: rgba(255, 255, 255, 0.05);
     }
 }
@@ -508,9 +507,23 @@ html:not(.theme-chase) #district-confirm-btn:not(:disabled) {
     min-height: 44px;
     padding: 0.5rem;
     background: transparent;
-    color: #d6d2e1;
+    color: var(--cream);
     font-size: 0.9375rem;
-    font-weight: 500;
+    font-weight: 600;
+}
+
+/* Линия занимает уже существующий зазор. При сбое карт здесь видна подсказка. */
+#launch-note.hidden + .start-feedback {
+    position: relative;
+}
+
+#launch-note.hidden + .start-feedback::before {
+    content: '';
+    position: absolute;
+    top: -13px;
+    inset-inline: 0;
+    height: 1px;
+    background: rgba(253, 250, 228, 0.16);
 }
 
 /* Предупреждение Яндекса помещается в отступ перед обратной связью. */

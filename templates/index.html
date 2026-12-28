@@ -130,7 +130,8 @@
                     {% endif %}
                 </div>
 
-                {% set game = resume_preview if resume_url and resume_preview and not request.args.get('challenge', '').strip() else none %}
+                {% set regular = resume_preview if resume_preview and not resume_preview.daily else none %}
+                {% set game = regular if resume_url and not request.args.get('challenge', '').strip() else none %}
                 {% set district = game and game.district_name %}
                 {% set territory = {'center': 0, 'hard': 2}.get(game.difficulty, 1) %}
                 {% set territory_name = game.difficulty_name if game else 'Средняя' %}
@@ -209,7 +210,7 @@
 
                 <div id="resume-game" class="start-actions{% if game %} is-split{% endif %}"
                      data-resume-url="{{ resume_url }}"
-                     {% if resume_preview %}data-preview='{{ resume_preview | tojson }}'{% endif %}
+                     {% if regular %}data-preview='{{ regular | tojson }}'{% endif %}
                      {% if resume_url and resume_preview is undefined and session.get('game_id') %}aria-busy="true"{% endif %}>
                     <button type="button" id="resume-btn" class="btn{% if not game %} hidden{% endif %}"
                             {% if game %}aria-describedby="resume-round"{% endif %}>
@@ -228,7 +229,7 @@
                         </span>
                     </button>
                     <button type="button" id="start-btn" class="btn{% if not game %} btn-primary{% endif %}"
-                            {% if resume_preview %}aria-haspopup="dialog"{% endif %}>
+                            {% if regular %}aria-haspopup="dialog"{% endif %}>
                         <svg viewBox="0 0 20 20" width="19" height="19" fill="none" stroke="currentColor"
                              stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
                             <path d="M10 3v14M3 10h14"/>
@@ -237,7 +238,7 @@
                     </button>
                 </div>
                 <button id="daily-btn" type="button" class="btn" aria-describedby="launch-note"
-                        {% if session.get('daily_game', {}).get('date') == daily_date.isoformat() %}data-attempt{% endif %}>
+                        {% if session.get('daily_game', {}).get('date') == daily_date.isoformat() %}data-attempt="{{ session['daily_game']['game_id'] }}"{% endif %}>
                     <time class="daily-calendar" datetime="{{ daily_date }}" aria-hidden="true">{{ daily_date.day }}</time>
                     <span id="daily-label">Вызов дня</span>
                     <span class="daily-status">
@@ -264,17 +265,17 @@
     <dialog id="new-game-dialog" aria-labelledby="new-game-title"
             aria-describedby="new-game-intro saved-game-summary new-game-warning">
         <div class="recovery-card">
-            <h2 id="new-game-title">Начать новую игру?</h2>
+            <h2 id="new-game-title"></h2>
             <p id="new-game-intro">У тебя осталась незавершённая игра.</p>
             <p id="saved-game-summary">
                 <strong id="resume-round">{% if game %}Раунд {{ game.location.round }} из {{ game.total_rounds }}{% endif %}</strong>
                 <strong id="resume-score"></strong>
                 <span id="resume-settings"></span>
             </p>
-            <p id="new-game-warning">При начале новой игры текущий прогресс будет потерян.</p>
+            <p id="new-game-warning"></p>
             <div class="new-game-actions">
                 <button type="button" class="btn btn-secondary" id="cancel-new-game" autofocus>Отмена</button>
-                <button type="button" class="btn btn-primary" id="confirm-new-game">Начать новую игру</button>
+                <button type="button" class="btn btn-primary" id="confirm-new-game"></button>
             </div>
         </div>
     </dialog>
